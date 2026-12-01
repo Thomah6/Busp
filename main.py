@@ -353,6 +353,7 @@ HTML = r"""<!doctype html>
 
   #map { position:fixed; inset:0; background:var(--ink); }
   .leaflet-container { background:var(--ink); font-family:inherit; }
+  .tiles-dark { filter:invert(1) hue-rotate(180deg) brightness(.92) contrast(.9) saturate(.75); }
   .leaflet-popup-content-wrapper, .leaflet-popup-tip { background:var(--panel); color:var(--text); border:1px solid var(--line); }
   .leaflet-popup-content { margin:10px 14px; line-height:1.4; }
 
@@ -433,7 +434,7 @@ HTML = r"""<!doctype html>
     <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
   </button>
   <div id="sheetBody"><div class="msg">Carregando ônibus por perto…</div></div>
-  <div class="foot">&copy; OpenStreetMap &copy; CARTO</div>
+  <div class="foot">&copy; OpenStreetMap contributors</div>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
@@ -445,7 +446,7 @@ let mode = { type: 'nearby' };               // nearby | line | stop
 const busLayer = L.layerGroup(), stopLayer = L.layerGroup();
 
 const map = L.map('map', { zoomControl: false, attributionControl: false }).setView([-23.5505, -46.6333], 15);
-L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', { subdomains: 'abcd', maxZoom: 20 }).addTo(map);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, className: 'tiles-dark' }).addTo(map);
 busLayer.addTo(map); stopLayer.addTo(map);
 function syncZoom() { document.body.classList.toggle('zlow', map.getZoom() < 15); }
 map.on('zoomend', syncZoom); syncZoom();
