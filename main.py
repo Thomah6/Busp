@@ -2,7 +2,7 @@
 BusSP - ônibus de São Paulo em tempo real (produção).
 
 Um único arquivo: API (FastAPI) + site/PWA embutido.
-Requer a variável de ambiente SPTRANS_TOKEN (API Olho Vivo da SPTrans).
+API Olho Vivo da SPTrans (https).
 """
 import asyncio
 import logging
@@ -16,8 +16,12 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 log = logging.getLogger("uvicorn.error")
 
-TOKEN = os.getenv("SPTRANS_TOKEN", "").strip().strip('"').strip("'").strip()
-BASE = os.getenv("SPTRANS_BASE", "http://api.olhovivo.sptrans.com.br/v2.1").rstrip("/")
+# Token no código (tem prioridade). Para usar a variável SPTRANS_TOKEN do Render,
+# deixe TOKEN_FIXO = "".
+TOKEN_FIXO = "9688c8a5ad7ba3ac193d55bcb4750927b3e96d81d4b44d90e8677cf480ca28fe"
+
+TOKEN = (TOKEN_FIXO or os.getenv("SPTRANS_TOKEN", "")).strip().strip('"').strip("'").strip()
+BASE = os.getenv("SPTRANS_BASE", "https://api.olhovivo.sptrans.com.br/v2.1").rstrip("/")
 SP_CENTER = (-23.5505, -46.6333)
 
 POS_TTL = 10          # segundos entre atualizações de /Posicao
@@ -36,7 +40,7 @@ _pos_lock = asyncio.Lock()
 _pos = {"ts": 0.0, "hr": None, "veic": []}
 
 if not TOKEN:
-    log.error("SPTRANS_TOKEN não definido: a API vai responder 503.")
+    log.error("Token da SPTrans não definido: a API vai responder 503.")
 
 
 # ----------------------------------------------------------------------------
@@ -44,7 +48,7 @@ if not TOKEN:
 # ----------------------------------------------------------------------------
 def need_token():
     if not TOKEN:
-        raise HTTPException(503, "Servidor sem token da SPTrans (defina SPTRANS_TOKEN)")
+        raise HTTPException(503, "Servidor sem token da SPTrans")
 
 
 async def _login() -> bool:
@@ -173,29 +177,28 @@ async def status():
 
 @app.get("/api/debug")
 async def debug():
-    """Diagnóstico: IP de saída do servidor e teste de login em HTTP e HTTPS."""
-    info: dict = {"token_len": len(TOKEN), "base": BASE}
+    """Diagnóstico: IP de saída do servidor e teste de login."""
+    info: dict = {"token_len": len(TOKEN), "base": BASE,
+                  "token_inicio": TOKEN[:6], "token_fim": TOKEN[-6:]}
     try:
         r = await client.get("https://api.ipify.org", timeout=8)
         info["ip_servidor"] = r.text.strip()
     except Exception as e:
         info["ip_servidor"] = f"erro: {e.__class__.__name__}"
     if not TOKEN:
-        info["erro"] = "SPTRANS_TOKEN não está definido"
+        info["erro"] = "Token não definido"
         return info
-    for name, base in (("http", "http://api.olhovivo.sptrans.com.br/v2.1"),
-                       ("https", "https://api.olhovivo.sptrans.com.br/v2.1")):
-        try:
-            async with httpx.AsyncClient(timeout=15) as c:
-                r = await c.post(f"{base}/Login/Autenticar", params={"token": TOKEN})
-                res = {"status": r.status_code, "body": r.text[:120]}
-                if r.text.strip().lower() == "true":
-                    r2 = await c.get(f"{base}/Linha/Buscar", params={"termosBusca": "8000"})
-                    res["linha_status"] = r2.status_code
-                    res["linha_amostra"] = r2.text[:150]
-        except Exception as e:
-            res = {"erro": repr(e)}
-        info[name] = res
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.post(f"{BASE}/Login/Autenticar", params={"token": TOKEN})
+            res = {"status": r.status_code, "body": r.text[:120]}
+            if r.text.strip().lower() == "true":
+                r2 = await c.get(f"{BASE}/Linha/Buscar", params={"termosBusca": "8000"})
+                res["linha_status"] = r2.status_code
+                res["linha_amostra"] = r2.text[:150]
+    except Exception as e:
+        res = {"erro": repr(e)}
+    info["login"] = res
     return info
 
 
@@ -303,7 +306,7 @@ async def icon():
 @app.get("/sw.js")
 async def sw():
     js = """
-const CACHE = 'bussp-v3';
+const CACHE = 'bussp-v4';
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.add('/')).catch(()=>{})); self.skipWaiting(); });
 self.addEventListener('activate', e => e.waitUntil(
   caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())
@@ -314,6 +317,28 @@ self.addEventListener('fetch', e => {
 });
 """
     return Response(js, media_type="application/javascript", headers={"Service-Worker-Allowed": "/"})
+
+
+@app.get("/teste", response_class=HTMLResponse)
+async def teste():
+    return TESTE
+
+
+TESTE = """<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<body style="font-family:sans-serif;padding:16px">
+<h3>Teste de login SPTrans (a partir do seu celular)</h3>
+<form id="f" method="post">
+  <input id="t" style="width:100%;padding:10px" placeholder="cole o token">
+  <br><br>
+  <button style="padding:10px 16px">Testar</button>
+</form>
+<script>
+f.onsubmit = () => {
+  f.action = 'https://api.olhovivo.sptrans.com.br/v2.1/Login/Autenticar?token=' + encodeURIComponent(t.value.trim());
+};
+</script>
+"""
 
 
 @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
@@ -542,7 +567,7 @@ $('#loc').onclick = () => { if (mode.type !== 'nearby') backToNearby(); locate(f
 api('/api/status').then(s => {
   if (!s.configured) {
     const a = $('#alert');
-    a.textContent = 'Servidor sem token da SPTrans (variável SPTRANS_TOKEN).';
+    a.textContent = 'Servidor sem token da SPTrans.';
     a.style.display = 'block';
   }
 }).catch(() => {});
