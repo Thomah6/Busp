@@ -1,5 +1,5 @@
 """
-BusSP - ônibus de São Paulo em tempo real (MVP).
+BusSP - ônibus de São Paulo em tempo real (MVP, base).
 
 Um único arquivo: API (FastAPI) + site/PWA embutido.
 
@@ -10,6 +10,7 @@ Sem nenhum dos dois, o app roda em modo DEMO (dados fictícios).
 
 Para ver por que a SPTrans está recusando o acesso, abra /api/debug no navegador.
 """
+import asyncio
 import math
 import os
 import random
@@ -44,7 +45,9 @@ ORDER = ["apilib", "legacy"] if APILIB_TOKEN else ["legacy", "apilib"]
 # Acesso à API Olho Vivo (dois caminhos possíveis, detecta o que funciona)
 # ----------------------------------------------------------------------------
 class UpstreamError(Exception):
-    pass
+    def __init__(self, msg: str, transient: bool = False):
+        super().__init__(msg)
+        self.transient = transient  # falha passageira: vale tentar de novo
 
 
 async def _get(strategy: str, path: str, params: dict | None):
@@ -70,19 +73,22 @@ async def _get(strategy: str, path: str, params: dict | None):
                     continue
                 break
     except httpx.HTTPError as e:
-        raise UpstreamError(f"sem conexão ({type(e).__name__})")
+        raise UpstreamError(f"sem conexão ({type(e).__name__})", transient=True)
 
     if r.status_code in (401, 403):
         raise UpstreamError(f"HTTP {r.status_code}, acesso negado (token recusado)")
+    if r.status_code >= 500:
+        raise UpstreamError(f"HTTP {r.status_code}", transient=True)
     if r.status_code != 200:
         raise UpstreamError(f"HTTP {r.status_code}")
     try:
         return r.json()
     except ValueError:
-        raise UpstreamError(f"resposta inesperada: {r.text.strip()[:60]!r}")
+        raise UpstreamError(f"resposta inesperada: {r.text.strip()[:60]!r}", transient=True)
 
 
 async def sptrans(path: str, params: dict | None = None, ttl: int = 0):
+    """Chamada com cache curto, nova tentativa em falha passageira e dado antigo como reserva."""
     params = params or {}
     key = (path, tuple(sorted(params.items())))
     now = time.time()
@@ -93,19 +99,27 @@ async def sptrans(path: str, params: dict | None = None, ttl: int = 0):
     strategies = [_state["strategy"]] if _state["strategy"] else ORDER
     errors = []
     for s in strategies:
-        try:
-            data = await _get(s, path, params)
-        except UpstreamError as e:
-            errors.append(f"{s}: {e}")
-            if _state["strategy"] == s:
-                _state["strategy"] = None
-            continue
-        _state["strategy"] = s
-        if ttl:
-            if len(_cache) > 200:
-                _cache.clear()
-            _cache[key] = (now, data)
-        return data
+        for attempt in range(2):
+            try:
+                data = await _get(s, path, params)
+            except UpstreamError as e:
+                if e.transient and attempt == 0:
+                    await asyncio.sleep(0.4)
+                    continue
+                errors.append(f"{s}: {e}")
+                if _state["strategy"] == s and not e.transient:
+                    _state["strategy"] = None
+                break
+            _state["strategy"] = s
+            if ttl:
+                if len(_cache) > 600:
+                    _cache.clear()
+                _cache[key] = (now, data)
+            return data
+
+    # Falhou: se houver um dado recente guardado, usa ele em vez de dar erro.
+    if hit and now - hit[0] < max(ttl * 6, 180):
+        return hit[1]
     raise HTTPException(502, " | ".join(errors))
 
 
@@ -114,6 +128,15 @@ def dist_m(lat1, lon1, lat2, lon2) -> float:
     dy = (lat2 - lat1) * 111_320
     dx = (lon2 - lon1) * 111_320 * math.cos(math.radians(lat1))
     return math.hypot(dx, dy)
+
+
+async def stops_of_line(cl: int):
+    """Paradas de uma linha, na ordem do trajeto (guardadas por 6 horas)."""
+    data = await sptrans("/Parada/BuscarParadasPorLinha", {"codigoLinha": cl}, ttl=21600)
+    return [
+        {"cp": s["cp"], "nome": s.get("np", ""), "end": s.get("ed", ""), "lat": s["py"], "lon": s["px"]}
+        for s in data
+    ]
 
 
 # ----------------------------------------------------------------------------
@@ -163,6 +186,30 @@ def demo_prevision(cp: int):
             "previsoes": [(now + timedelta(minutes=m)).strftime("%H:%M") for m in mins],
         })
     return linhas
+
+
+def demo_line_detail(label: str):
+    now = datetime.now(TZ)
+    t = time.time()
+    stops = []
+    for i in range(10):
+        stops.append({
+            "cp": 200 + i, "nome": f"Parada demo {i + 1}", "end": "Av. Paulista",
+            "lat": SP_CENTER[0] - 0.014 + i * 0.003,
+            "lon": SP_CENTER[1] - 0.025 + i * 0.005 + math.sin(i) * 0.002,
+            "eta": [],
+        })
+    for i in (2, 4, 7):
+        stops[i]["eta"] = [(now + timedelta(minutes=3 + i * 2)).strftime("%H:%M"),
+                           (now + timedelta(minutes=13 + i * 2)).strftime("%H:%M")]
+    buses = []
+    for k, j in enumerate((1, 4, 7)):
+        buses.append({
+            "l": label, "p": 10000 + k, "acess": bool(k % 2),
+            "lat": stops[j]["lat"] + math.sin(t / 40 + k) * 0.0008,
+            "lon": stops[j]["lon"] + math.cos(t / 40 + k) * 0.0008,
+        })
+    return {"demo": True, "buses": buses, "stops": stops}
 
 
 # ----------------------------------------------------------------------------
@@ -223,6 +270,38 @@ async def nearby(lat: float, lon: float, raio: int = Query(1000, ge=100, le=5000
     return {"demo": False, "hr": data.get("hr"), "buses": found[:150]}
 
 
+@app.get("/api/paradas/perto")
+async def paradas_perto(lat: float, lon: float, raio: int = Query(400, ge=100, le=1500)):
+    """Paradas num raio (metros). Descobre pelas linhas que passam por perto."""
+    if DEMO:
+        out = []
+        for i, (dy, dx) in enumerate([(0.0012, 0.0008), (-0.0018, 0.0015), (0.0025, -0.001), (-0.002, -0.0022), (0.0032, 0.0028)]):
+            s = {"cp": 300 + i, "nome": f"Parada demo {i + 1}", "end": "Rua de demonstração", "lat": lat + dy, "lon": lon + dx}
+            s["dist"] = round(dist_m(lat, lon, s["lat"], s["lon"]))
+            out.append(s)
+        return sorted(out, key=lambda s: s["dist"])
+
+    pos = await sptrans("/Posicao", ttl=10)
+    cand = {}
+    for line in pos.get("l", []):
+        ds = [dist_m(lat, lon, v["py"], v["px"]) for v in line.get("vs", [])]
+        if ds and min(ds) <= 1000 and line.get("cl") is not None:
+            cand[line["cl"]] = min(ds)
+    cls = [cl for cl, _ in sorted(cand.items(), key=lambda kv: kv[1])[:8]]
+    if not cls:
+        return []
+    results = await asyncio.gather(*[stops_of_line(cl) for cl in cls], return_exceptions=True)
+    seen = {}
+    for res in results:
+        if isinstance(res, Exception):
+            continue
+        for s in res:
+            d = dist_m(lat, lon, s["lat"], s["lon"])
+            if d <= raio and s["cp"] not in seen:
+                seen[s["cp"]] = {**s, "dist": round(d)}
+    return sorted(seen.values(), key=lambda s: s["dist"])[:12]
+
+
 @app.get("/api/linhas")
 async def linhas(q: str = Query(..., min_length=2)):
     if DEMO:
@@ -253,6 +332,38 @@ async def onibus_da_linha(cl: int, label: str = ""):
             {"l": label, "p": v.get("p"), "lat": v["py"], "lon": v["px"], "acess": bool(v.get("a"))}
             for v in data.get("vs", [])
         ],
+    }
+
+
+@app.get("/api/linha/{cl}/detalhe")
+async def detalhe_da_linha(cl: int, label: str = ""):
+    """Tudo para a tela da linha: ônibus em circulação, paradas em ordem e próximas chegadas."""
+    if DEMO:
+        return demo_line_detail(label)
+    stops = await stops_of_line(cl)
+    buses_data, prev_data = await asyncio.gather(
+        sptrans("/Posicao/Linha", {"codigoLinha": cl}, ttl=8),
+        sptrans("/Previsao/Linha", {"codigoLinha": cl}, ttl=10),
+        return_exceptions=True,
+    )
+    if isinstance(buses_data, Exception):
+        raise buses_data
+    eta = {}
+    if isinstance(prev_data, dict):
+        for p in prev_data.get("ps", []) or []:
+            times = [v.get("t") for v in p.get("vs", []) if v.get("t")]
+            if times:
+                eta[p.get("cp")] = times[:3]
+    for s in stops:
+        s["eta"] = eta.get(s["cp"], [])
+    return {
+        "demo": False,
+        "hr": buses_data.get("hr"),
+        "buses": [
+            {"l": label, "p": v.get("p"), "lat": v["py"], "lon": v["px"], "acess": bool(v.get("a"))}
+            for v in buses_data.get("vs", [])
+        ],
+        "stops": stops,
     }
 
 
@@ -314,7 +425,7 @@ async def icon():
 @app.get("/sw.js")
 async def sw():
     js = """
-const CACHE = 'bussp-v2';
+const CACHE = 'bussp-v3';
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.add('/')).catch(()=>{})); self.skipWaiting(); });
 self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', e => {
@@ -376,29 +487,38 @@ HTML = r"""<!doctype html>
   .row .t b { display:block; font-weight:600; }
   .row .t span { display:block; color:var(--mut); font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .pin { flex:none; width:14px; height:14px; margin:0 6px; border-radius:50%; border:3px solid var(--amber); }
+  .dist { flex:none; color:var(--mut); font-size:14px; }
 
   .led-tag { flex:none; font:700 18px/1.3 'Barlow Condensed', sans-serif; background:#000; color:var(--amber); border:1px solid #5a4000; border-radius:7px; padding:0 8px; white-space:nowrap; text-shadow:0 0 6px rgba(255,176,0,.5); }
 
   #sheet { position:fixed; z-index:1000; left:10px; right:10px; bottom:calc(10px + env(safe-area-inset-bottom)); max-height:44vh; display:flex; flex-direction:column;
            background:rgba(20,24,29,.95); -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px); border:1px solid var(--line); border-radius:22px; box-shadow:0 -4px 30px rgba(0,0,0,.5); }
   #sheetBody { overflow:auto; padding:16px 16px 8px; }
+  #sheetBody .row { padding:10px 2px; }
   .foot { padding:0 16px 10px; font-size:11px; color:#5d6670; }
   #loc { position:absolute; right:4px; top:-58px; width:46px; height:46px; border-radius:50%; display:grid; place-items:center; background:var(--panel); border:1px solid var(--line); color:var(--text); box-shadow:0 6px 18px rgba(0,0,0,.45); }
 
   .head { display:flex; align-items:center; gap:12px; margin-bottom:12px; }
   .head > div { min-width:0; }
+  .head .grow { flex:1; }
   .title { font-weight:600; font-size:20px; line-height:1.15; }
   .sub { color:var(--mut); font-size:14px; margin-top:2px; }
-  .back { flex:none; width:38px; height:38px; border-radius:12px; display:grid; place-items:center; background:var(--panel2); border:1px solid var(--line); color:var(--text); }
+  .back, .star { flex:none; width:38px; height:38px; border-radius:12px; display:grid; place-items:center; background:var(--panel2); border:1px solid var(--line); color:var(--text); }
+  .star { color:var(--mut); }
+  .star.on { color:var(--amber); border-color:#5a4000; }
+  .star.on svg { fill:var(--amber); }
 
-  .leds { display:flex; flex-wrap:wrap; gap:8px; padding-bottom:8px; }
+  .lab { color:var(--mut); font-size:13px; font-weight:500; margin:14px 0 6px; }
+  .lab.first { margin-top:0; }
+  .leds { display:flex; flex-wrap:wrap; gap:8px; padding-bottom:4px; }
   .led { display:inline-flex; align-items:center; gap:8px; padding:5px 10px; background:#000; color:var(--amber); border:1px solid #5a4000; border-radius:10px; font:700 21px/1.2 'Barlow Condensed', sans-serif; box-shadow:0 0 12px rgba(255,176,0,.12); }
   .led .n { font:600 12px/1.5 'Barlow', sans-serif; color:#000; background:var(--amber); border-radius:9px; padding:0 6px; min-width:18px; text-align:center; }
+  .chipstop { display:inline-flex; align-items:center; gap:2px; max-width:100%; padding:7px 12px 7px 4px; background:var(--panel2); color:var(--text); border:1px solid var(--line); border-radius:12px; font:500 15px 'Barlow', sans-serif; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 
   .pv { display:flex; align-items:center; gap:12px; padding:10px 0; border-bottom:1px solid var(--line); }
   .pv:last-child { border-bottom:0; }
   .pv .d { flex:1; min-width:0; color:var(--mut); font-size:14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .times { display:flex; gap:6px; }
+  .times { display:flex; gap:6px; flex:none; }
   .time { font:700 18px/1.2 'Barlow Condensed', sans-serif; color:var(--amber); background:#1d1600; border-radius:7px; padding:1px 8px; }
 
   .msg { color:var(--mut); padding:6px 2px 12px; font-size:15px; }
@@ -443,11 +563,13 @@ const $ = s => document.querySelector(s);
 const sheet = $('#sheetBody');
 let me = null, meMarker = null, timer = null;
 let mode = { type: 'nearby' };               // nearby | line | stop
-const busLayer = L.layerGroup(), stopLayer = L.layerGroup();
+let lastNearby = null, nearFail = 0;
+let nearStops = [], lastStopsAt = 0, lastStopsPos = null;
 
+const routeLayer = L.layerGroup(), nearLayer = L.layerGroup(), stopLayer = L.layerGroup(), busLayer = L.layerGroup();
 const map = L.map('map', { zoomControl: false, attributionControl: false }).setView([-23.5505, -46.6333], 15);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, className: 'tiles-dark' }).addTo(map);
-busLayer.addTo(map); stopLayer.addTo(map);
+routeLayer.addTo(map); nearLayer.addTo(map); stopLayer.addTo(map); busLayer.addTo(map);
 function syncZoom() { document.body.classList.toggle('zlow', map.getZoom() < 15); }
 map.on('zoomend', syncZoom); syncZoom();
 
@@ -466,22 +588,60 @@ async function api(path) {
   return r.json();
 }
 
+/* ---------- favoritos (ficam salvos no celular) ---------- */
+const FKEY = 'bussp:fav';
+function favs() { try { return JSON.parse(localStorage.getItem(FKEY) || '[]'); } catch (e) { return []; } }
+function saveFavs(a) { try { localStorage.setItem(FKEY, JSON.stringify(a.slice(0, 20))); } catch (e) {} }
+const favId = f => f.t + ':' + (f.t === 'line' ? f.cl : f.cp);
+function isFav(f) { return favs().some(x => favId(x) === favId(f)); }
+function toggleFav(f) {
+  const a = favs(), i = a.findIndex(x => favId(x) === favId(f));
+  if (i >= 0) a.splice(i, 1); else a.unshift(f);
+  saveFavs(a);
+  return i < 0;
+}
+const STAR_SVG = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 17l-5.2 2.7 1-5.9-4.3-4.1 5.9-.8z"/></svg>';
+function starBtn(f) { const on = isFav(f); return '<button class="star' + (on ? ' on' : '') + '" id="star" aria-label="Favoritar" aria-pressed="' + on + '">' + STAR_SVG + '</button>'; }
+function bindStar(f) {
+  const b = $('#star'); if (!b) return;
+  b.onclick = () => { const on = toggleFav(f); b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); };
+}
+
 /* ---------- mapa ---------- */
-function drawBuses(buses, fit) {
+function fitTo(pts) {
+  if (!pts.length) return;
+  map.fitBounds(pts, { paddingTopLeft: [30, 90], paddingBottomRight: [30, Math.round(innerHeight * 0.46)], maxZoom: 16 });
+}
+function clearMap() { busLayer.clearLayers(); stopLayer.clearLayers(); routeLayer.clearLayers(); nearLayer.clearLayers(); }
+
+function drawBuses(buses) {
   busLayer.clearLayers();
-  const pts = [];
   buses.forEach(b => {
     const icon = L.divIcon({ className: '', html: '<div class="bus"><span>' + esc(short(b.l)) + '</span></div>', iconSize: [0, 0] });
     const m = L.marker([b.lat, b.lon], { icon });
     m.bindPopup('<b>' + esc(b.l) + '</b>' + (b.d ? '<br>' + esc(b.d) : '') + '<br>Veículo ' + esc(b.p) + (b.acess ? '<br>Acessível' : ''));
     busLayer.addLayer(m);
-    pts.push([b.lat, b.lon]);
   });
-  if (fit && pts.length) map.fitBounds(pts, { padding: [50, 50], maxZoom: 16 });
 }
 
-/* ---------- painel inferior ---------- */
+function drawRoute(stops) {
+  routeLayer.clearLayers();
+  if (!stops.length) return;
+  L.polyline(stops.map(s => [s.lat, s.lon]), { color: '#ffb000', weight: 3, opacity: 0.45 }).addTo(routeLayer);
+  stops.forEach(s => L.circleMarker([s.lat, s.lon], { radius: 5, color: '#ffb000', weight: 2, fillColor: '#0b0d10', fillOpacity: 1 })
+    .on('click', () => openStop(s)).addTo(routeLayer));
+}
+
+function drawNearStops() {
+  nearLayer.clearLayers();
+  if (mode.type !== 'nearby') return;
+  nearStops.forEach(s => L.circleMarker([s.lat, s.lon], { radius: 7, color: '#fff', weight: 2, fillColor: '#0b0d10', fillOpacity: 1 })
+    .on('click', () => openStop(s)).addTo(nearLayer));
+}
+
+/* ---------- tela inicial ---------- */
 function renderNearby(d) {
+  const keep = sheet.scrollTop;
   const g = {};
   d.buses.forEach(b => {
     if (!g[b.l]) g[b.l] = { l: b.l, cl: b.cl, d: b.d, n: 0, min: b.dist || 0 };
@@ -489,18 +649,94 @@ function renderNearby(d) {
     if ((b.dist || 0) < g[b.l].min) g[b.l].min = b.dist;
   });
   const arr = Object.values(g).sort((a, b) => a.min - b.min).slice(0, 14);
-  let h = '<div class="head"><div><div class="title">Perto de você</div><div class="sub">' +
-    (d.buses.length ? d.buses.length + ' ônibus em 1 km' : 'Nenhum ônibus em 1 km') + '</div></div></div>';
+  const fl = favs();
+  let h = '';
+  if (fl.length) {
+    h += '<div class="lab first">Favoritos</div><div class="leds">' + fl.map((f, i) => f.t === 'line'
+      ? '<button class="led" data-f="' + i + '">' + esc(short(f.letreiro)) + '</button>'
+      : '<button class="chipstop" data-f="' + i + '"><span class="pin"></span>' + esc(f.nome) + '</button>').join('') + '</div>';
+  }
+  h += '<div class="lab' + (fl.length ? '' : ' first') + '">Perto de você: ' +
+    (d.buses.length ? d.buses.length + ' ônibus em 1 km' : 'nenhum ônibus em 1 km') + '</div>';
   if (arr.length) {
     h += '<div class="leds">' + arr.map((x, i) => '<button class="led" data-i="' + i + '">' + esc(short(x.l)) + '<span class="n">' + x.n + '</span></button>').join('') + '</div>';
   } else {
     h += '<div class="msg">Busque uma linha ou parada na barra de cima.</div>';
   }
+  if (nearStops.length) {
+    h += '<div class="lab">Paradas perto</div>' + nearStops.slice(0, 6).map((s, i) =>
+      '<div class="row" data-s="' + i + '"><span class="pin"></span><div class="t"><b>' + esc(s.nome) + '</b><span>' + esc(s.end) +
+      '</span></div><span class="dist">' + esc(s.dist) + ' m</span></div>').join('');
+  }
   sheet.innerHTML = h;
-  sheet.querySelectorAll('.led').forEach(el => el.onclick = () => {
+  sheet.scrollTop = keep;
+  sheet.querySelectorAll('[data-f]').forEach(el => el.onclick = () => {
+    const f = fl[+el.dataset.f];
+    if (f.t === 'line') openLine({ cl: f.cl, letreiro: f.letreiro, tp: f.tp || '', ts: f.ts || '' }); else openStop(f);
+  });
+  sheet.querySelectorAll('[data-i]').forEach(el => el.onclick = () => {
     const x = arr[+el.dataset.i];
     if (x.cl) openLine({ cl: x.cl, letreiro: x.l, tp: '', ts: x.d || '' });
   });
+  sheet.querySelectorAll('[data-s]').forEach(el => el.onclick = () => openStop(nearStops[+el.dataset.s]));
+}
+
+async function loadNearStops(force) {
+  const c = me ? { lat: me[0], lng: me[1] } : map.getCenter();
+  const moved = lastStopsPos ? Math.hypot((c.lat - lastStopsPos.lat) * 111000, (c.lng - lastStopsPos.lng) * 102000) : 1e9;
+  if (!force && Date.now() - lastStopsAt < 60000 && moved < 150) return;
+  lastStopsAt = Date.now(); lastStopsPos = { lat: c.lat, lng: c.lng };
+  try { nearStops = await api('/api/paradas/perto?lat=' + c.lat + '&lon=' + c.lng + '&raio=400'); } catch (e) { return; }
+  if (mode.type === 'nearby') { drawNearStops(); if (lastNearby) renderNearby(lastNearby); }
+}
+
+function backToNearby() {
+  mode = { type: 'nearby' };
+  clearMap();
+  if (lastNearby) { drawBuses(lastNearby.buses); drawNearStops(); renderNearby(lastNearby); }
+  else sheet.innerHTML = '<div class="msg">Carregando ônibus por perto…</div>';
+  refresh(); startLoop();
+}
+
+/* ---------- tela da linha ---------- */
+const BACK = '<button class="back" id="back" aria-label="Voltar"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>';
+
+function openLine(l) {
+  hideResults();
+  const fav = { t: 'line', cl: l.cl, letreiro: l.letreiro, tp: l.tp || '', ts: l.ts || '' };
+  mode = { type: 'line', cl: l.cl, label: l.letreiro, loaded: false, fail: 0 };
+  clearMap();
+  sheet.innerHTML = '<div class="head">' + BACK + '<span class="led-tag">' + esc(l.letreiro) + '</span><div class="grow"><div class="title">' +
+    esc(l.ts || l.tp || 'Linha') + '</div><div class="sub" id="linfo">Carregando…</div></div>' + starBtn(fav) + '</div><div id="lstops"></div>';
+  $('#back').onclick = backToNearby;
+  bindStar(fav);
+  refresh(true); startLoop();
+}
+
+function renderLineStops(d) {
+  const box = $('#lstops'); if (!box) return;
+  const withEta = d.stops.filter(s => s.eta && s.eta.length).sort((a, b) => a.eta[0].localeCompare(b.eta[0])).slice(0, 8);
+  if (!withEta.length) { box.innerHTML = '<div class="msg">Sem previsão de chegada nas paradas agora. As paradas da linha estão no mapa.</div>'; return; }
+  box.innerHTML = '<div class="lab first">Próximas chegadas</div>' + withEta.map((s, i) =>
+    '<div class="row" data-s="' + i + '"><span class="pin"></span><div class="t"><b>' + esc(s.nome) + '</b><span>' + esc(s.end) + '</span></div>' +
+    '<span class="times">' + s.eta.map(t => '<span class="time">' + esc(t) + '</span>').join('') + '</span></div>').join('');
+  box.querySelectorAll('[data-s]').forEach(el => el.onclick = () => openStop(withEta[+el.dataset.s]));
+}
+
+/* ---------- tela da parada ---------- */
+function openStop(s) {
+  hideResults();
+  const fav = { t: 'stop', cp: s.cp, nome: s.nome, end: s.end, lat: s.lat, lon: s.lon };
+  mode = { type: 'stop', cp: s.cp };
+  clearMap();
+  L.marker([s.lat, s.lon], { icon: L.divIcon({ className: '', html: '<div class="stop"></div>', iconSize: [0, 0] }) }).addTo(stopLayer);
+  map.setView([s.lat, s.lon], 17, { animate: false });
+  map.panBy([0, Math.round(innerHeight * 0.2)], { animate: false });
+  sheet.innerHTML = '<div class="head">' + BACK + '<div class="grow"><div class="title">' + esc(s.nome) + '</div><div class="sub">' + esc(s.end) +
+    '</div></div>' + starBtn(fav) + '</div><div id="prev"><div class="msg">Carregando previsões…</div></div>';
+  $('#back').onclick = backToNearby;
+  bindStar(fav);
+  refresh(); startLoop();
 }
 
 function renderPrevision(linhas) {
@@ -513,37 +749,6 @@ function renderPrevision(linhas) {
   ).join('');
 }
 
-const BACK = '<button class="back" id="back" aria-label="Voltar"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>';
-
-function openLine(l) {
-  hideResults();
-  mode = { type: 'line', cl: l.cl, label: l.letreiro };
-  stopLayer.clearLayers();
-  sheet.innerHTML = '<div class="head">' + BACK + '<span class="led-tag">' + esc(l.letreiro) + '</span><div><div class="title">' +
-    esc(l.ts || l.tp || 'Linha') + '</div><div class="sub" id="linfo">Carregando…</div></div></div>';
-  $('#back').onclick = backToNearby;
-  refresh(true); startLoop();
-}
-
-function openStop(s) {
-  hideResults();
-  mode = { type: 'stop', cp: s.cp };
-  busLayer.clearLayers(); stopLayer.clearLayers();
-  L.marker([s.lat, s.lon], { icon: L.divIcon({ className: '', html: '<div class="stop"></div>', iconSize: [0, 0] }) }).addTo(stopLayer);
-  map.setView([s.lat, s.lon], 17);
-  sheet.innerHTML = '<div class="head">' + BACK + '<div><div class="title">' + esc(s.nome) + '</div><div class="sub">' + esc(s.end) +
-    '</div></div></div><div id="prev"><div class="msg">Carregando previsões…</div></div>';
-  $('#back').onclick = backToNearby;
-  refresh(false); startLoop();
-}
-
-function backToNearby() {
-  mode = { type: 'nearby' };
-  stopLayer.clearLayers();
-  sheet.innerHTML = '<div class="msg">Carregando ônibus por perto…</div>';
-  refresh(false); startLoop();
-}
-
 /* ---------- atualização ---------- */
 async function refresh(fit) {
   const m = mode;
@@ -552,13 +757,17 @@ async function refresh(fit) {
       const c = me ? { lat: me[0], lng: me[1] } : map.getCenter();
       const d = await api('/api/nearby?lat=' + c.lat + '&lon=' + c.lng + '&raio=1000');
       if (mode !== m) return;
-      drawBuses(d.buses, false); renderNearby(d);
+      lastNearby = d; nearFail = 0;
+      drawBuses(d.buses); renderNearby(d); loadNearStops(false);
     } else if (m.type === 'line') {
-      const d = await api('/api/linha/' + m.cl + '/onibus?label=' + encodeURIComponent(m.label));
+      const d = await api('/api/linha/' + m.cl + '/detalhe?label=' + encodeURIComponent(m.label));
       if (mode !== m) return;
-      drawBuses(d.buses, fit);
+      m.loaded = true; m.fail = 0;
+      drawBuses(d.buses); drawRoute(d.stops);
+      if (fit) fitTo(d.buses.map(b => [b.lat, b.lon]).concat(d.stops.map(s => [s.lat, s.lon])));
       const el = $('#linfo');
       if (el) el.textContent = d.buses.length ? d.buses.length + ' ônibus circulando agora' : 'Nenhum ônibus circulando agora';
+      renderLineStops(d);
     } else {
       const d = await api('/api/parada/' + m.cp + '/previsao');
       if (mode !== m) return;
@@ -566,9 +775,15 @@ async function refresh(fit) {
     }
   } catch (e) {
     if (mode !== m) return;
-    if (m.type === 'nearby') sheet.innerHTML = errHtml(e.message);
-    else if (m.type === 'line') { const el = $('#linfo'); if (el) el.textContent = e.message; }
-    else { const el = $('#prev'); if (el) el.innerHTML = errHtml(e.message); }
+    if (m.type === 'nearby') {
+      if (lastNearby && ++nearFail < 3) return;      // falha passageira: mantém o que já estava na tela
+      sheet.innerHTML = errHtml(e.message);
+    } else if (m.type === 'line') {
+      if (m.loaded && ++m.fail < 3) return;
+      const el = $('#linfo'); if (el) el.textContent = e.message;
+    } else {
+      const el = $('#prev'); if (el && el.querySelector('.msg')) el.innerHTML = errHtml(e.message);
+    }
   }
 }
 function startLoop() { clearInterval(timer); timer = setInterval(() => refresh(false), 15000); }
@@ -612,20 +827,23 @@ q.addEventListener('input', () => {
 clearBtn.onclick = () => { q.value = ''; clearBtn.style.display = 'none'; seq++; results.style.display = 'none'; q.focus(); };
 
 /* ---------- localização ---------- */
-function locate(initial) {
+function locate() {
   if (!navigator.geolocation) return;
   navigator.geolocation.getCurrentPosition(pos => {
     me = [pos.coords.latitude, pos.coords.longitude];
     if (meMarker) map.removeLayer(meMarker);
     meMarker = L.marker(me, { icon: L.divIcon({ className: '', html: '<div class="me"></div>', iconSize: [0, 0] }), interactive: false }).addTo(map);
-    map.setView(me, 16);
-    if (mode.type === 'nearby') refresh(false);
+    if (mode.type === 'nearby') {
+      map.setView(me, 16, { animate: false });
+      map.panBy([0, Math.round(innerHeight * 0.12)], { animate: false });
+      refresh(); loadNearStops(true);
+    }
   }, () => {}, { enableHighAccuracy: true, timeout: 10000 });
 }
-$('#loc').onclick = () => { if (mode.type !== 'nearby') backToNearby(); locate(false); };
+$('#loc').onclick = () => { if (mode.type !== 'nearby') backToNearby(); locate(); };
 
 api('/api/status').then(s => { if (s.demo) $('#demo').style.display = 'block'; }).catch(() => {});
-refresh(false); startLoop(); locate(true);
+refresh(); startLoop(); locate();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 </script>
 </body>
