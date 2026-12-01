@@ -1,158 +1,112 @@
 """
-BusSP - ônibus de São Paulo em tempo real (produção).
+BusSP - ônibus de São Paulo em tempo real (MVP).
 
 Um único arquivo: API (FastAPI) + site/PWA embutido.
-API Olho Vivo da SPTrans (https).
+
+Variáveis de ambiente (no Render > Environment):
+  APILIB_TOKEN   token do portal oficial APILIB da Prefeitura (recomendado)
+  SPTRANS_TOKEN  token do portal antigo da SPTrans (opcional)
+Sem nenhum dos dois, o app roda em modo DEMO (dados fictícios).
+
+Para ver por que a SPTrans está recusando o acesso, abra /api/debug no navegador.
 """
-import asyncio
-import logging
 import math
 import os
+import random
 import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-log = logging.getLogger("uvicorn.error")
+APILIB_TOKEN = os.getenv("APILIB_TOKEN", "").strip()
+LEGACY_TOKEN = os.getenv("SPTRANS_TOKEN", "").strip()
+DEMO = not (APILIB_TOKEN or LEGACY_TOKEN)
 
-# Token no código (tem prioridade). Para usar a variável SPTRANS_TOKEN do Render,
-# deixe TOKEN_FIXO = "".
-TOKEN_FIXO = "9688c8a5ad7ba3ac193d55bcb4750927b3e96d81d4b44d90e8677cf480ca28fe"
+GATEWAY_BASE = "https://gateway.apilib.prefeitura.sp.gov.br/sptrans/olhovivo/v2.1"
+LEGACY_BASE = "https://api.olhovivo.sptrans.com.br/v2.1"
 
-TOKEN = (TOKEN_FIXO or os.getenv("SPTRANS_TOKEN", "")).strip().strip('"').strip("'").strip()
-BASE = os.getenv("SPTRANS_BASE", "https://api.olhovivo.sptrans.com.br/v2.1").rstrip("/")
+TZ = ZoneInfo("America/Sao_Paulo")
 SP_CENTER = (-23.5505, -46.6333)
 
-POS_TTL = 10          # segundos entre atualizações de /Posicao
-STALE_MAX = 300       # usa dado antigo por até 5 min se a SPTrans cair
-
-app = FastAPI(title="BusSP", docs_url=None, redoc_url=None)
-client = httpx.AsyncClient(
-    timeout=httpx.Timeout(25.0, connect=10.0),
-    follow_redirects=True,
-    headers={"User-Agent": "BusSP/1.0"},
-)
+app = FastAPI(title="BusSP")
+client = httpx.AsyncClient(timeout=httpx.Timeout(20, connect=10), follow_redirects=True)
 _cache: dict = {}
-_session = {"ok": False, "err": ""}
-_login_lock = asyncio.Lock()
-_pos_lock = asyncio.Lock()
-_pos = {"ts": 0.0, "hr": None, "veic": []}
+_state = {"strategy": None, "legacy_logged": False}
 
-if not TOKEN:
-    log.error("Token da SPTrans não definido: a API vai responder 503.")
+# Se só SPTRANS_TOKEN existir, tenta o modo antigo primeiro; com APILIB_TOKEN, o oficial primeiro.
+ORDER = ["apilib", "legacy"] if APILIB_TOKEN else ["legacy", "apilib"]
 
 
 # ----------------------------------------------------------------------------
-# Acesso à API Olho Vivo
+# Acesso à API Olho Vivo (dois caminhos possíveis, detecta o que funciona)
 # ----------------------------------------------------------------------------
-def need_token():
-    if not TOKEN:
-        raise HTTPException(503, "Servidor sem token da SPTrans")
+class UpstreamError(Exception):
+    pass
 
 
-async def _login() -> bool:
+async def _get(strategy: str, path: str, params: dict | None):
+    """Faz uma chamada e devolve o JSON, ou levanta UpstreamError com o motivo."""
     try:
-        r = await client.post(f"{BASE}/Login/Autenticar", params={"token": TOKEN})
+        if strategy == "apilib":
+            token = APILIB_TOKEN or LEGACY_TOKEN
+            r = await client.get(
+                f"{GATEWAY_BASE}{path}", params=params,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        else:
+            token = LEGACY_TOKEN or APILIB_TOKEN
+            for attempt in range(2):
+                if not _state["legacy_logged"]:
+                    lr = await client.post(f"{LEGACY_BASE}/Login/Autenticar", params={"token": token})
+                    if lr.status_code != 200 or lr.text.strip().lower() != "true":
+                        raise UpstreamError(f"login recusado (HTTP {lr.status_code}, resposta: {lr.text.strip()[:40] or 'vazia'})")
+                    _state["legacy_logged"] = True
+                r = await client.get(f"{LEGACY_BASE}{path}", params=params)
+                if r.status_code == 401 and attempt == 0:
+                    _state["legacy_logged"] = False
+                    continue
+                break
     except httpx.HTTPError as e:
-        _session.update(ok=False, err=f"Sem conexão com a SPTrans ({e.__class__.__name__})")
-        log.error("Login SPTrans falhou: %r", e)
-        return False
+        raise UpstreamError(f"sem conexão ({type(e).__name__})")
 
-    body = r.text.strip()
-    ok = r.status_code == 200 and body.lower() == "true"
-    if ok:
-        _session.update(ok=True, err="")
-        log.info("Login SPTrans OK")
-    else:
-        _session.update(ok=False, err=f"Login recusado pela SPTrans (HTTP {r.status_code}: {body[:60]!r})")
-        log.error("Login SPTrans recusado: %s %r", r.status_code, body[:200])
-    return ok
-
-
-async def _ensure_login():
-    if _session["ok"]:
-        return
-    async with _login_lock:
-        if not _session["ok"]:
-            await _login()
-    if not _session["ok"]:
-        raise HTTPException(502, _session["err"] or "Token da SPTrans inválido")
-
-
-async def _fetch(path: str, params: dict | None = None):
-    """GET autenticado na SPTrans, com relogin e uma nova tentativa."""
-    last = "SPTrans indisponível"
-    for _ in range(2):
-        await _ensure_login()
-        try:
-            r = await client.get(f"{BASE}{path}", params=params or {})
-        except httpx.HTTPError as e:
-            last = f"SPTrans fora do ar ({e.__class__.__name__})"
-            log.error("Erro em %s: %r", path, e)
-            continue
-        if r.status_code in (401, 403):
-            _session["ok"] = False
-            last = "Sessão da SPTrans expirada"
-            continue
-        if r.status_code >= 400:
-            log.error("SPTrans %s -> HTTP %s", path, r.status_code)
-            raise HTTPException(502, f"SPTrans respondeu HTTP {r.status_code}")
-        try:
-            data = r.json()
-        except ValueError:
-            log.error("Resposta inválida em %s: %r", path, r.text[:200])
-            raise HTTPException(502, "Resposta inválida da SPTrans")
-        if isinstance(data, dict) and "authorization has been denied" in str(data.get("Message", "")).lower():
-            _session["ok"] = False
-            last = "Sessão da SPTrans expirada"
-            continue
-        return data
-    raise HTTPException(502, last)
+    if r.status_code in (401, 403):
+        raise UpstreamError(f"HTTP {r.status_code}, acesso negado (token recusado)")
+    if r.status_code != 200:
+        raise UpstreamError(f"HTTP {r.status_code}")
+    try:
+        return r.json()
+    except ValueError:
+        raise UpstreamError(f"resposta inesperada: {r.text.strip()[:60]!r}")
 
 
 async def sptrans(path: str, params: dict | None = None, ttl: int = 0):
-    """Chamada com cache; se a SPTrans falhar, devolve o último dado conhecido."""
     params = params or {}
     key = (path, tuple(sorted(params.items())))
     now = time.time()
     hit = _cache.get(key)
     if ttl and hit and now - hit[0] < ttl:
         return hit[1]
-    try:
-        data = await _fetch(path, params)
-    except HTTPException:
-        if hit and now - hit[0] < STALE_MAX:
-            return hit[1]
-        raise
-    if ttl:
-        if len(_cache) > 300:
-            _cache.clear()
-        _cache[key] = (now, data)
-    return data
 
-
-async def get_positions() -> dict:
-    """Posição de todos os ônibus (compacta e compartilhada entre usuários)."""
-    if time.time() - _pos["ts"] < POS_TTL:
-        return _pos
-    async with _pos_lock:
-        if time.time() - _pos["ts"] < POS_TTL:
-            return _pos
+    strategies = [_state["strategy"]] if _state["strategy"] else ORDER
+    errors = []
+    for s in strategies:
         try:
-            data = await _fetch("/Posicao")
-        except HTTPException:
-            if _pos["veic"] and time.time() - _pos["ts"] < STALE_MAX:
-                return _pos
-            raise
-        veic = []
-        for line in data.get("l", []):
-            c = line.get("c", "")
-            d = line.get("lt0") or ""
-            for v in line.get("vs", []):
-                veic.append((c, d, v.get("p"), bool(v.get("a")), v["py"], v["px"]))
-        _pos.update(ts=time.time(), hr=data.get("hr"), veic=veic)
-        return _pos
+            data = await _get(s, path, params)
+        except UpstreamError as e:
+            errors.append(f"{s}: {e}")
+            if _state["strategy"] == s:
+                _state["strategy"] = None
+            continue
+        _state["strategy"] = s
+        if ttl:
+            if len(_cache) > 200:
+                _cache.clear()
+            _cache[key] = (now, data)
+        return data
+    raise HTTPException(502, " | ".join(errors))
 
 
 def dist_m(lat1, lon1, lat2, lon2) -> float:
@@ -163,84 +117,137 @@ def dist_m(lat1, lon1, lat2, lon2) -> float:
 
 
 # ----------------------------------------------------------------------------
+# Dados de demonstração
+# ----------------------------------------------------------------------------
+DEMO_LINES = [
+    {"cl": 1, "letreiro": "8000-10", "sl": 1, "tp": "TERM. PQ. D. PEDRO II", "ts": "TERM. LAPA"},
+    {"cl": 2, "letreiro": "875A-10", "sl": 1, "tp": "TERM. PQ. D. PEDRO II", "ts": "JD. ELIANA"},
+    {"cl": 3, "letreiro": "3091-10", "sl": 1, "tp": "TERM. SACOMA", "ts": "TERM. SANTO AMARO"},
+    {"cl": 4, "letreiro": "5111-10", "sl": 1, "tp": "TERM. VARGINHA", "ts": "METRO SANTANA"},
+    {"cl": 5, "letreiro": "N631-11", "sl": 1, "tp": "TERM. PQ. D. PEDRO II", "ts": "VILA NOVA CACHOEIRINHA"},
+]
+DEMO_STOPS = [
+    {"cp": 100, "nome": "Av. Paulista, 1000", "end": "Av. Paulista", "lat": -23.5645, "lon": -46.6520},
+    {"cp": 101, "nome": "Metrô Brigadeiro", "end": "Av. Brigadeiro Luís Antônio", "lat": -23.5707, "lon": -46.6455},
+    {"cp": 102, "nome": "Term. Pq. D. Pedro II", "end": "Pq. D. Pedro II", "lat": -23.5453, "lon": -46.6285},
+]
+
+
+def demo_buses(lat: float, lon: float, n: int = 16, label: str | None = None):
+    t = time.time()
+    out = []
+    for i in range(n):
+        r = random.Random(i * 7919)
+        line = DEMO_LINES[i % len(DEMO_LINES)]
+        out.append({
+            "l": label or line["letreiro"],
+            "cl": line["cl"],
+            "d": line["ts"],
+            "p": 10000 + i,
+            "lat": lat + r.uniform(-0.007, 0.007) + math.sin(t / 50 + i) * 0.0006,
+            "lon": lon + r.uniform(-0.007, 0.007) + math.cos(t / 50 + i) * 0.0006,
+            "acess": bool(i % 2),
+            "dist": 100 + i * 45,
+        })
+    return out
+
+
+def demo_prevision(cp: int):
+    now = datetime.now(TZ)
+    linhas = []
+    for i, line in enumerate(DEMO_LINES[:4]):
+        mins = sorted(random.Random(cp * 31 + i).sample(range(2, 25), 2))
+        linhas.append({
+            "linha": line["letreiro"],
+            "destino": line["ts"],
+            "previsoes": [(now + timedelta(minutes=m)).strftime("%H:%M") for m in mins],
+        })
+    return linhas
+
+
+# ----------------------------------------------------------------------------
 # API
 # ----------------------------------------------------------------------------
-@app.get("/health")
-async def health():
-    return {"ok": True}
-
-
 @app.get("/api/status")
 async def status():
-    return {"configured": bool(TOKEN), "session": _session["ok"], "center": SP_CENTER}
+    return {"demo": DEMO, "center": SP_CENTER}
 
 
 @app.get("/api/debug")
 async def debug():
-    """Diagnóstico: IP de saída do servidor e teste de login."""
-    info: dict = {"token_len": len(TOKEN), "base": BASE,
-                  "token_inicio": TOKEN[:6], "token_fim": TOKEN[-6:]}
-    try:
-        r = await client.get("https://api.ipify.org", timeout=8)
-        info["ip_servidor"] = r.text.strip()
-    except Exception as e:
-        info["ip_servidor"] = f"erro: {e.__class__.__name__}"
-    if not TOKEN:
-        info["erro"] = "Token não definido"
+    """Mostra o que a SPTrans responde para cada forma de acesso (sem revelar o token)."""
+    info = {
+        "demo": DEMO,
+        "apilib_token_definido": bool(APILIB_TOKEN),
+        "sptrans_token_definido": bool(LEGACY_TOKEN),
+        "tamanho_token": len(APILIB_TOKEN or LEGACY_TOKEN),
+        "caminho_ativo": _state["strategy"],
+        "testes": {},
+    }
+    if DEMO:
         return info
-    try:
-        async with httpx.AsyncClient(timeout=15) as c:
-            r = await c.post(f"{BASE}/Login/Autenticar", params={"token": TOKEN})
-            res = {"status": r.status_code, "body": r.text[:120]}
-            if r.text.strip().lower() == "true":
-                r2 = await c.get(f"{BASE}/Linha/Buscar", params={"termosBusca": "8000"})
-                res["linha_status"] = r2.status_code
-                res["linha_amostra"] = r2.text[:150]
-    except Exception as e:
-        res = {"erro": repr(e)}
-    info["login"] = res
+    _state["legacy_logged"] = False
+    for s in ("apilib", "legacy"):
+        try:
+            data = await _get(s, "/Linha/Buscar", {"termosBusca": "8000"})
+            info["testes"][s] = f"OK ({len(data)} linhas encontradas)"
+        except UpstreamError as e:
+            info["testes"][s] = f"FALHOU: {e}"
     return info
 
 
 @app.get("/api/nearby")
 async def nearby(lat: float, lon: float, raio: int = Query(1000, ge=100, le=5000)):
     """Ônibus num raio (metros) ao redor do ponto."""
-    need_token()
-    pos = await get_positions()
+    if DEMO:
+        return {"demo": True, "buses": demo_buses(lat, lon)}
+
+    data = await sptrans("/Posicao", ttl=10)
     found = []
-    for c, d, p, a, py, px in pos["veic"]:
-        dist = dist_m(lat, lon, py, px)
-        if dist <= raio:
-            found.append({"l": c, "d": d, "p": p, "lat": py, "lon": px, "acess": a, "dist": round(dist)})
+    for line in data.get("l", []):
+        destino = line.get("lt0") or ""
+        for v in line.get("vs", []):
+            d = dist_m(lat, lon, v["py"], v["px"])
+            if d <= raio:
+                found.append({
+                    "l": line.get("c", ""),
+                    "cl": line.get("cl"),
+                    "d": destino,
+                    "p": v.get("p"),
+                    "lat": v["py"],
+                    "lon": v["px"],
+                    "acess": bool(v.get("a")),
+                    "dist": round(d),
+                })
     found.sort(key=lambda b: b["dist"])
-    return {"hr": pos["hr"], "buses": found[:150]}
+    return {"demo": False, "hr": data.get("hr"), "buses": found[:150]}
 
 
 @app.get("/api/linhas")
 async def linhas(q: str = Query(..., min_length=2)):
-    need_token()
+    if DEMO:
+        ql = q.lower()
+        return [l for l in DEMO_LINES if ql in l["letreiro"].lower() or ql in l["ts"].lower() or ql in l["tp"].lower()]
     data = await sptrans("/Linha/Buscar", {"termosBusca": q}, ttl=300)
-    out = []
-    for l in data[:30]:
-        try:
-            letreiro = f'{l["lt"]}-{int(l["tl"]):02d}'
-        except (KeyError, TypeError, ValueError):
-            letreiro = str(l.get("lt", ""))
-        out.append({
+    return [
+        {
             "cl": l["cl"],
-            "letreiro": letreiro,
-            "sl": l.get("sl", 1),
+            "letreiro": f'{l["lt"]}-{int(l["tl"]):02d}',
+            "sl": l["sl"],
             "tp": l.get("tp", ""),
             "ts": l.get("ts", ""),
-        })
-    return out
+        }
+        for l in data[:30]
+    ]
 
 
 @app.get("/api/linha/{cl}/onibus")
 async def onibus_da_linha(cl: int, label: str = ""):
-    need_token()
+    if DEMO:
+        return {"demo": True, "buses": demo_buses(*SP_CENTER, n=6, label=label or None)}
     data = await sptrans("/Posicao/Linha", {"codigoLinha": cl}, ttl=8)
     return {
+        "demo": False,
         "hr": data.get("hr"),
         "buses": [
             {"l": label, "p": v.get("p"), "lat": v["py"], "lon": v["px"], "acess": bool(v.get("a"))}
@@ -251,7 +258,9 @@ async def onibus_da_linha(cl: int, label: str = ""):
 
 @app.get("/api/paradas")
 async def paradas(q: str = Query(..., min_length=2)):
-    need_token()
+    if DEMO:
+        ql = q.lower()
+        return [s for s in DEMO_STOPS if ql in s["nome"].lower() or ql in s["end"].lower()]
     data = await sptrans("/Parada/Buscar", {"termosBusca": q}, ttl=300)
     return [
         {"cp": s["cp"], "nome": s.get("np", ""), "end": s.get("ed", ""), "lat": s["py"], "lon": s["px"]}
@@ -261,15 +270,16 @@ async def paradas(q: str = Query(..., min_length=2)):
 
 @app.get("/api/parada/{cp}/previsao")
 async def previsao(cp: int):
-    need_token()
+    if DEMO:
+        return {"demo": True, "linhas": demo_prevision(cp)}
     data = await sptrans("/Previsao/Parada", {"codigoParada": cp}, ttl=15)
     p = data.get("p") or {}
-    out = []
+    linhas_out = []
     for l in p.get("l", []):
         horarios = [v.get("t") for v in l.get("vs", []) if v.get("t")]
-        out.append({"linha": l.get("c", ""), "destino": l.get("lt0", ""), "previsoes": horarios[:3]})
-    out.sort(key=lambda x: x["previsoes"][0] if x["previsoes"] else "99:99")
-    return {"hr": data.get("hr"), "linhas": out}
+        linhas_out.append({"linha": l.get("c", ""), "destino": l.get("lt0", ""), "previsoes": horarios[:3]})
+    linhas_out.sort(key=lambda x: x["previsoes"][0] if x["previsoes"] else "99:99")
+    return {"demo": False, "hr": data.get("hr"), "linhas": linhas_out}
 
 
 # ----------------------------------------------------------------------------
@@ -283,8 +293,8 @@ async def manifest():
         "description": "Ônibus de São Paulo em tempo real",
         "start_url": "/",
         "display": "standalone",
-        "background_color": "#0f172a",
-        "theme_color": "#0f172a",
+        "background_color": "#0b0d10",
+        "theme_color": "#0b0d10",
         "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}],
     })
 
@@ -293,12 +303,10 @@ async def manifest():
 async def icon():
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
-        '<rect width="512" height="512" rx="110" fill="#0f172a"/>'
-        '<rect x="96" y="120" width="320" height="230" rx="40" fill="#22c55e"/>'
-        '<rect x="128" y="152" width="256" height="90" rx="14" fill="#0f172a"/>'
-        '<circle cx="164" cy="378" r="30" fill="#e2e8f0"/><circle cx="348" cy="378" r="30" fill="#e2e8f0"/>'
-        '<rect x="136" y="274" width="60" height="22" rx="8" fill="#0f172a"/>'
-        '<rect x="316" y="274" width="60" height="22" rx="8" fill="#0f172a"/></svg>'
+        '<rect width="512" height="512" rx="110" fill="#0b0d10"/>'
+        '<rect x="84" y="150" width="344" height="212" rx="34" fill="#000" stroke="#ffb000" stroke-width="14"/>'
+        '<text x="256" y="300" text-anchor="middle" font-family="Arial Narrow, Arial, sans-serif" '
+        'font-weight="700" font-size="150" fill="#ffb000">8000</text></svg>'
     )
     return Response(svg, media_type="image/svg+xml")
 
@@ -306,39 +314,15 @@ async def icon():
 @app.get("/sw.js")
 async def sw():
     js = """
-const CACHE = 'bussp-v4';
+const CACHE = 'bussp-v2';
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.add('/')).catch(()=>{})); self.skipWaiting(); });
-self.addEventListener('activate', e => e.waitUntil(
-  caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())
-));
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET' || new URL(e.request.url).pathname.startsWith('/api/')) return;
   e.respondWith(fetch(e.request).catch(() => caches.match(e.request).then(r => r || caches.match('/'))));
 });
 """
     return Response(js, media_type="application/javascript", headers={"Service-Worker-Allowed": "/"})
-
-
-@app.get("/teste", response_class=HTMLResponse)
-async def teste():
-    return TESTE
-
-
-TESTE = """<!doctype html>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<body style="font-family:sans-serif;padding:16px">
-<h3>Teste de login SPTrans (a partir do seu celular)</h3>
-<form id="f" method="post">
-  <input id="t" style="width:100%;padding:10px" placeholder="cole o token">
-  <br><br>
-  <button style="padding:10px 16px">Testar</button>
-</form>
-<script>
-f.onsubmit = () => {
-  f.action = 'https://api.olhovivo.sptrans.com.br/v2.1/Login/Autenticar?token=' + encodeURIComponent(t.value.trim());
-};
-</script>
-"""
 
 
 @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
@@ -351,228 +335,296 @@ HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0f172a">
+<meta name="theme-color" content="#0b0d10">
 <title>BusSP</title>
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" href="/icon.svg">
 <link rel="apple-touch-icon" href="/icon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
 <style>
-  :root { --bg:#0f172a; --card:#1e293b; --line:#334155; --txt:#e2e8f0; --mut:#94a3b8; --acc:#22c55e; }
+  :root { --ink:#0b0d10; --panel:#14181d; --panel2:#1b2127; --line:#2a3139; --text:#e8eaed; --mut:#8b94a0; --amber:#ffb000; --blue:#4da3ff; --red:#ff7a6b; }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
-  html,body { height:100%; margin:0; background:var(--bg); color:var(--txt); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
-  #map { position:fixed; inset:0; z-index:0; }
-  #alert { position:fixed; top:0; left:0; right:0; z-index:1000; background:#b91c1c; color:#fff; text-align:center; font-size:12px; padding:5px 8px; display:none; }
-  #sheet { position:fixed; left:0; right:0; bottom:0; z-index:1000; background:var(--bg); border-top-left-radius:18px; border-top-right-radius:18px;
-           box-shadow:0 -6px 24px rgba(0,0,0,.4); max-height:56vh; display:flex; flex-direction:column; padding-bottom:env(safe-area-inset-bottom); }
-  #grab { width:42px; height:4px; background:var(--line); border-radius:4px; margin:8px auto 4px; }
-  #bar { display:flex; gap:8px; padding:6px 12px 10px; }
-  #q { flex:1; background:var(--card); border:1px solid var(--line); color:var(--txt); border-radius:12px; padding:12px 14px; font-size:16px; outline:none; }
-  #q:focus { border-color:var(--acc); }
-  button { background:var(--card); color:var(--txt); border:1px solid var(--line); border-radius:12px; padding:0 14px; font-size:18px; }
-  #content { overflow-y:auto; padding:0 12px 12px; }
-  .sec { color:var(--mut); font-size:12px; text-transform:uppercase; letter-spacing:.06em; margin:10px 2px 6px; }
-  .item { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin-bottom:8px; }
-  .item:active { border-color:var(--acc); }
-  .tag { display:inline-block; background:var(--acc); color:#052e16; font-weight:700; border-radius:7px; padding:1px 7px; margin-right:8px; font-size:14px; }
-  .sub { color:var(--mut); font-size:13px; margin-top:3px; }
-  .times { margin-top:6px; display:flex; gap:6px; flex-wrap:wrap; }
-  .time { background:#0b3b22; color:#86efac; border-radius:8px; padding:2px 8px; font-weight:600; font-size:14px; }
-  .chip { display:inline-flex; align-items:center; gap:6px; background:var(--card); border:1px solid var(--acc); border-radius:20px; padding:6px 12px; margin:2px 2px 8px 0; font-size:14px; }
-  .msg { color:var(--mut); text-align:center; padding:14px 6px; font-size:14px; }
-  .msg.err { color:#fca5a5; }
-  .bus { background:var(--acc); color:#052e16; font-weight:700; font-size:11px; border:2px solid #052e16; border-radius:8px; padding:1px 4px; white-space:nowrap; transform:translate(-50%,-50%); position:absolute; }
-  .leaflet-div-icon { background:none; border:none; }
+  html, body { height:100%; margin:0; background:var(--ink); color:var(--text); font:400 16px/1.35 'Barlow', system-ui, sans-serif; }
+  button { font-family:inherit; cursor:pointer; }
+  button:focus-visible, input:focus-visible { outline:2px solid var(--amber); outline-offset:2px; }
+
+  #map { position:fixed; inset:0; background:var(--ink); }
+  .leaflet-container { background:var(--ink); font-family:inherit; }
+  .leaflet-popup-content-wrapper, .leaflet-popup-tip { background:var(--panel); color:var(--text); border:1px solid var(--line); }
+  .leaflet-popup-content { margin:10px 14px; line-height:1.4; }
+
+  #top { position:fixed; z-index:1000; top:calc(10px + env(safe-area-inset-top)); left:10px; right:10px; }
+  #searchbar { display:flex; align-items:center; gap:10px; height:50px; padding:0 6px 0 14px; background:rgba(20,24,29,.93); -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px);
+               border:1px solid var(--line); border-radius:16px; box-shadow:0 8px 28px rgba(0,0,0,.45); }
+  #searchbar:focus-within { border-color:var(--amber); }
+  #searchbar svg { flex:none; color:var(--mut); }
+  #q { flex:1; min-width:0; background:none; border:0; outline:0; color:var(--text); font:500 17px 'Barlow', sans-serif; }
+  #q::placeholder { color:var(--mut); }
+  #clear { display:none; width:38px; height:38px; border:0; border-radius:12px; background:none; color:var(--mut); font-size:22px; }
+  #demo { display:none; margin-top:8px; width:max-content; max-width:100%; background:var(--amber); color:#000; font-weight:600; font-size:13px; border-radius:20px; padding:4px 12px; }
+  #results { display:none; margin-top:8px; max-height:52vh; overflow:auto; background:rgba(20,24,29,.97); border:1px solid var(--line); border-radius:16px; box-shadow:0 12px 32px rgba(0,0,0,.5); }
+
+  .sec { color:var(--mut); font-size:13px; font-weight:500; padding:12px 14px 4px; }
+  .row { display:flex; align-items:center; gap:12px; padding:11px 14px; border-bottom:1px solid var(--line); cursor:pointer; }
+  .row:last-child { border-bottom:0; }
+  .row:active { background:var(--panel2); }
+  .row .t { min-width:0; flex:1; }
+  .row .t b { display:block; font-weight:600; }
+  .row .t span { display:block; color:var(--mut); font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .pin { flex:none; width:14px; height:14px; margin:0 6px; border-radius:50%; border:3px solid var(--amber); }
+
+  .led-tag { flex:none; font:700 18px/1.3 'Barlow Condensed', sans-serif; background:#000; color:var(--amber); border:1px solid #5a4000; border-radius:7px; padding:0 8px; white-space:nowrap; text-shadow:0 0 6px rgba(255,176,0,.5); }
+
+  #sheet { position:fixed; z-index:1000; left:10px; right:10px; bottom:calc(10px + env(safe-area-inset-bottom)); max-height:44vh; display:flex; flex-direction:column;
+           background:rgba(20,24,29,.95); -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px); border:1px solid var(--line); border-radius:22px; box-shadow:0 -4px 30px rgba(0,0,0,.5); }
+  #sheetBody { overflow:auto; padding:16px 16px 8px; }
+  .foot { padding:0 16px 10px; font-size:11px; color:#5d6670; }
+  #loc { position:absolute; right:4px; top:-58px; width:46px; height:46px; border-radius:50%; display:grid; place-items:center; background:var(--panel); border:1px solid var(--line); color:var(--text); box-shadow:0 6px 18px rgba(0,0,0,.45); }
+
+  .head { display:flex; align-items:center; gap:12px; margin-bottom:12px; }
+  .head > div { min-width:0; }
+  .title { font-weight:600; font-size:20px; line-height:1.15; }
+  .sub { color:var(--mut); font-size:14px; margin-top:2px; }
+  .back { flex:none; width:38px; height:38px; border-radius:12px; display:grid; place-items:center; background:var(--panel2); border:1px solid var(--line); color:var(--text); }
+
+  .leds { display:flex; flex-wrap:wrap; gap:8px; padding-bottom:8px; }
+  .led { display:inline-flex; align-items:center; gap:8px; padding:5px 10px; background:#000; color:var(--amber); border:1px solid #5a4000; border-radius:10px; font:700 21px/1.2 'Barlow Condensed', sans-serif; box-shadow:0 0 12px rgba(255,176,0,.12); }
+  .led .n { font:600 12px/1.5 'Barlow', sans-serif; color:#000; background:var(--amber); border-radius:9px; padding:0 6px; min-width:18px; text-align:center; }
+
+  .pv { display:flex; align-items:center; gap:12px; padding:10px 0; border-bottom:1px solid var(--line); }
+  .pv:last-child { border-bottom:0; }
+  .pv .d { flex:1; min-width:0; color:var(--mut); font-size:14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .times { display:flex; gap:6px; }
+  .time { font:700 18px/1.2 'Barlow Condensed', sans-serif; color:var(--amber); background:#1d1600; border-radius:7px; padding:1px 8px; }
+
+  .msg { color:var(--mut); padding:6px 2px 12px; font-size:15px; }
+  .err { padding:2px 2px 12px; }
+  .err b { display:block; color:var(--red); font-weight:600; }
+  .err span { display:block; margin-top:4px; color:var(--mut); font-size:13px; word-break:break-word; }
+
+  .bus { position:absolute; transform:translate(-50%,-50%); background:#000; border:1.5px solid var(--amber); color:var(--amber); border-radius:7px; padding:0 6px;
+         font:700 14px/1.35 'Barlow Condensed', sans-serif; white-space:nowrap; box-shadow:0 0 10px rgba(255,176,0,.35); }
+  body.zlow .bus { width:9px; height:9px; padding:0; border:0; border-radius:50%; background:var(--amber); }
+  body.zlow .bus span { display:none; }
+  .stop { position:absolute; width:18px; height:18px; margin:-9px 0 0 -9px; border-radius:50%; background:var(--amber); border:3px solid #fff; box-shadow:0 0 0 6px rgba(255,176,0,.25); }
+  .me { position:absolute; width:18px; height:18px; margin:-9px 0 0 -9px; border-radius:50%; background:var(--blue); border:3px solid #fff; animation:pulse 2s infinite; }
+  @keyframes pulse { 0% { box-shadow:0 0 0 0 rgba(77,163,255,.6); } 100% { box-shadow:0 0 0 18px rgba(77,163,255,0); } }
+  @media (prefers-reduced-motion: reduce) { .me { animation:none; } }
 </style>
 </head>
 <body>
-<div id="alert"></div>
 <div id="map"></div>
-<div id="sheet">
-  <div id="grab"></div>
-  <div id="bar">
-    <input id="q" type="search" placeholder="Linha (ex.: 8000) ou parada" autocomplete="off">
-    <button id="loc" title="Minha localização">&#9737;</button>
+
+<div id="top">
+  <div id="searchbar">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+    <input id="q" type="search" placeholder="Linha ou parada" autocomplete="off" enterkeyhint="search">
+    <button id="clear" aria-label="Limpar busca">&times;</button>
   </div>
-  <div id="content"><div class="msg">Carregando ônibus perto de você...</div></div>
+  <div id="demo">Modo demonstração: dados fictícios</div>
+  <div id="results"></div>
+</div>
+
+<div id="sheet">
+  <button id="loc" aria-label="Minha localização">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
+  </button>
+  <div id="sheetBody"><div class="msg">Carregando ônibus por perto…</div></div>
+  <div class="foot">&copy; OpenStreetMap &copy; CARTO</div>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
 <script>
 const $ = s => document.querySelector(s);
-const content = $('#content');
-let center = [-23.5505, -46.6333];
-let me = null, meMarker = null;
-let mode = { type: 'nearby' };      // nearby | line | stop
-let busLayer = L.layerGroup();
-let stopLayer = L.layerGroup();
-let timer = null;
+const sheet = $('#sheetBody');
+let me = null, meMarker = null, timer = null;
+let mode = { type: 'nearby' };               // nearby | line | stop
+const busLayer = L.layerGroup(), stopLayer = L.layerGroup();
 
-const map = L.map('map', { zoomControl: false }).setView(center, 15);
-L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-  maxZoom: 19, attribution: '&copy; OpenStreetMap'
-}).addTo(map);
+const map = L.map('map', { zoomControl: false, attributionControl: false }).setView([-23.5505, -46.6333], 15);
+L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', { subdomains: 'abcd', maxZoom: 20 }).addTo(map);
 busLayer.addTo(map); stopLayer.addTo(map);
+function syncZoom() { document.body.classList.toggle('zlow', map.getZoom() < 15); }
+map.on('zoomend', syncZoom); syncZoom();
 
 function esc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+const short = l => String(l || '').split('-')[0];
+const errHtml = msg => '<div class="err"><b>A SPTrans não respondeu.</b><span>' + esc(msg) + '</span></div>';
 
 async function api(path) {
-  const r = await fetch(path);
+  let r;
+  try { r = await fetch(path); } catch (e) { throw new Error('Sem conexão com o servidor do BusSP.'); }
   if (!r.ok) {
-    let msg = 'Erro ' + r.status;
-    try { const j = await r.json(); if (j.detail) msg = j.detail; } catch (e) {}
-    throw new Error(msg);
+    let m = 'Erro ' + r.status;
+    try { const j = await r.json(); if (j.detail) m = j.detail; } catch (e) {}
+    throw new Error(m);
   }
   return r.json();
 }
 
+/* ---------- mapa ---------- */
 function drawBuses(buses, fit) {
   busLayer.clearLayers();
   const pts = [];
   buses.forEach(b => {
-    const icon = L.divIcon({ className: '', html: '<div class="bus">' + esc(b.l || '•') + '</div>', iconSize: [0, 0] });
+    const icon = L.divIcon({ className: '', html: '<div class="bus"><span>' + esc(short(b.l)) + '</span></div>', iconSize: [0, 0] });
     const m = L.marker([b.lat, b.lon], { icon });
-    m.bindPopup(
-      '<b>' + esc(b.l) + '</b>' +
-      (b.d ? '<br>→ ' + esc(b.d) : '') +
-      '<br>Veículo ' + esc(b.p) +
-      (b.acess ? '<br>♿ Acessível' : '')
-    );
+    m.bindPopup('<b>' + esc(b.l) + '</b>' + (b.d ? '<br>' + esc(b.d) : '') + '<br>Veículo ' + esc(b.p) + (b.acess ? '<br>Acessível' : ''));
     busLayer.addLayer(m);
     pts.push([b.lat, b.lon]);
   });
-  if (fit && pts.length) map.fitBounds(pts, { padding: [40, 40], maxZoom: 16 });
+  if (fit && pts.length) map.fitBounds(pts, { padding: [50, 50], maxZoom: 16 });
 }
 
-async function refresh(fit) {
-  try {
-    if (mode.type === 'nearby') {
-      const c = me || map.getCenter();
-      const lat = me ? me[0] : c.lat, lon = me ? me[1] : c.lng;
-      const d = await api('/api/nearby?lat=' + lat + '&lon=' + lon + '&raio=1000');
-      drawBuses(d.buses, false);
-      if (!content.querySelector('.item, .chip')) {
-        content.innerHTML = '<div class="msg">' + d.buses.length + ' ônibus num raio de 1 km. Busque uma linha ou parada acima.</div>';
-      }
-    } else if (mode.type === 'line') {
-      const d = await api('/api/linha/' + mode.cl + '/onibus?label=' + encodeURIComponent(mode.label));
-      drawBuses(d.buses, fit);
-      const info = $('#linfo');
-      if (info) info.textContent = d.buses.length ? d.buses.length + ' ônibus em circulação agora' : 'Nenhum ônibus em circulação agora';
-    } else if (mode.type === 'stop') {
-      const d = await api('/api/parada/' + mode.cp + '/previsao');
-      renderPrevision(d.linhas);
-    }
-  } catch (e) {
-    if (mode.type === 'nearby' && !content.querySelector('.item, .chip')) {
-      content.innerHTML = '<div class="msg err">' + esc(e.message) + '<br>Tentando de novo...</div>';
-    } else if (mode.type === 'line') {
-      const info = $('#linfo'); if (info) info.textContent = e.message;
-    } else if (mode.type === 'stop') {
-      const box = $('#prev'); if (box) box.innerHTML = '<div class="msg err">' + esc(e.message) + '</div>';
-    }
+/* ---------- painel inferior ---------- */
+function renderNearby(d) {
+  const g = {};
+  d.buses.forEach(b => {
+    if (!g[b.l]) g[b.l] = { l: b.l, cl: b.cl, d: b.d, n: 0, min: b.dist || 0 };
+    g[b.l].n++;
+    if ((b.dist || 0) < g[b.l].min) g[b.l].min = b.dist;
+  });
+  const arr = Object.values(g).sort((a, b) => a.min - b.min).slice(0, 14);
+  let h = '<div class="head"><div><div class="title">Perto de você</div><div class="sub">' +
+    (d.buses.length ? d.buses.length + ' ônibus em 1 km' : 'Nenhum ônibus em 1 km') + '</div></div></div>';
+  if (arr.length) {
+    h += '<div class="leds">' + arr.map((x, i) => '<button class="led" data-i="' + i + '">' + esc(short(x.l)) + '<span class="n">' + x.n + '</span></button>').join('') + '</div>';
+  } else {
+    h += '<div class="msg">Busque uma linha ou parada na barra de cima.</div>';
   }
-}
-
-function startLoop() {
-  clearInterval(timer);
-  timer = setInterval(() => refresh(false), 15000);
-}
-
-function backToNearby() {
-  mode = { type: 'nearby' };
-  stopLayer.clearLayers();
-  $('#q').value = '';
-  content.innerHTML = '<div class="msg">Mostrando ônibus perto de você.</div>';
-  refresh(false); startLoop();
-}
-
-function chip(text) {
-  return '<div class="chip"><span>' + esc(text) + '</span><span id="back" style="color:#f87171;cursor:pointer">✕ voltar</span></div>';
-}
-
-function openLine(l) {
-  mode = { type: 'line', cl: l.cl, label: l.letreiro };
-  stopLayer.clearLayers();
-  content.innerHTML = chip('Linha ' + l.letreiro) +
-    '<div class="item"><span class="tag">' + esc(l.letreiro) + '</span>' + esc(l.tp) + ' ⇄ ' + esc(l.ts) +
-    '<div class="sub" id="linfo">Carregando...</div></div>';
-  $('#back').onclick = backToNearby;
-  refresh(true); startLoop();
+  sheet.innerHTML = h;
+  sheet.querySelectorAll('.led').forEach(el => el.onclick = () => {
+    const x = arr[+el.dataset.i];
+    if (x.cl) openLine({ cl: x.cl, letreiro: x.l, tp: '', ts: x.d || '' });
+  });
 }
 
 function renderPrevision(linhas) {
   const box = $('#prev');
   if (!box) return;
-  if (!linhas.length) { box.innerHTML = '<div class="msg">Sem previsões para esta parada agora.</div>'; return; }
+  if (!linhas.length) { box.innerHTML = '<div class="msg">Sem previsão de chegada nesta parada agora.</div>'; return; }
   box.innerHTML = linhas.map(l =>
-    '<div class="item"><span class="tag">' + esc(l.linha) + '</span>' + esc(l.destino) +
-    '<div class="times">' + (l.previsoes.length ? l.previsoes.map(t => '<span class="time">' + esc(t) + '</span>').join('') : '<span class="sub">sem previsão</span>') + '</div></div>'
+    '<div class="pv"><span class="led-tag">' + esc(l.linha) + '</span><span class="d">' + esc(l.destino) + '</span>' +
+    '<span class="times">' + (l.previsoes.length ? l.previsoes.map(t => '<span class="time">' + esc(t) + '</span>').join('') : '<span class="d">sem previsão</span>') + '</span></div>'
   ).join('');
 }
 
+const BACK = '<button class="back" id="back" aria-label="Voltar"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>';
+
+function openLine(l) {
+  hideResults();
+  mode = { type: 'line', cl: l.cl, label: l.letreiro };
+  stopLayer.clearLayers();
+  sheet.innerHTML = '<div class="head">' + BACK + '<span class="led-tag">' + esc(l.letreiro) + '</span><div><div class="title">' +
+    esc(l.ts || l.tp || 'Linha') + '</div><div class="sub" id="linfo">Carregando…</div></div></div>';
+  $('#back').onclick = backToNearby;
+  refresh(true); startLoop();
+}
+
 function openStop(s) {
+  hideResults();
   mode = { type: 'stop', cp: s.cp };
   busLayer.clearLayers(); stopLayer.clearLayers();
-  L.circleMarker([s.lat, s.lon], { radius: 9, color: '#052e16', weight: 3, fillColor: '#22c55e', fillOpacity: 1 }).addTo(stopLayer);
+  L.marker([s.lat, s.lon], { icon: L.divIcon({ className: '', html: '<div class="stop"></div>', iconSize: [0, 0] }) }).addTo(stopLayer);
   map.setView([s.lat, s.lon], 17);
-  content.innerHTML = chip('Parada ' + s.nome) + '<div class="sub" style="margin:0 2px 8px">' + esc(s.end) + '</div><div id="prev"><div class="msg">Carregando previsões...</div></div>';
+  sheet.innerHTML = '<div class="head">' + BACK + '<div><div class="title">' + esc(s.nome) + '</div><div class="sub">' + esc(s.end) +
+    '</div></div></div><div id="prev"><div class="msg">Carregando previsões…</div></div>';
   $('#back').onclick = backToNearby;
   refresh(false); startLoop();
 }
 
-let searchSeq = 0;
-async function search(q) {
-  const seq = ++searchSeq;
-  if (q.length < 2) { if (mode.type === 'nearby') content.innerHTML = '<div class="msg">Mostrando ônibus perto de você.</div>'; return; }
-  content.innerHTML = '<div class="msg">Buscando...</div>';
-  try {
-    const [ls, ps] = await Promise.all([api('/api/linhas?q=' + encodeURIComponent(q)), api('/api/paradas?q=' + encodeURIComponent(q))]);
-    if (seq !== searchSeq) return;
-    let html = '';
-    if (ls.length) {
-      html += '<div class="sec">Linhas</div>';
-      html += ls.map((l, i) => '<div class="item" data-l="' + i + '"><span class="tag">' + esc(l.letreiro) + '</span>' + esc(l.sl === 1 ? l.ts : l.tp) + '<div class="sub">' + esc(l.tp) + ' ⇄ ' + esc(l.ts) + '</div></div>').join('');
-    }
-    if (ps.length) {
-      html += '<div class="sec">Paradas</div>';
-      html += ps.map((p, i) => '<div class="item" data-p="' + i + '"><b>' + esc(p.nome) + '</b><div class="sub">' + esc(p.end) + '</div></div>').join('');
-    }
-    if (!html) html = '<div class="msg">Nada encontrado para "' + esc(q) + '".</div>';
-    content.innerHTML = html;
-    content.querySelectorAll('[data-l]').forEach(el => el.onclick = () => openLine(ls[+el.dataset.l]));
-    content.querySelectorAll('[data-p]').forEach(el => el.onclick = () => openStop(ps[+el.dataset.p]));
-  } catch (e) {
-    if (seq !== searchSeq) return;
-    content.innerHTML = '<div class="msg err">' + esc(e.message || 'Erro na busca. Tente de novo.') + '</div>';
-  }
+function backToNearby() {
+  mode = { type: 'nearby' };
+  stopLayer.clearLayers();
+  sheet.innerHTML = '<div class="msg">Carregando ônibus por perto…</div>';
+  refresh(false); startLoop();
 }
 
-let debounce;
-$('#q').addEventListener('input', e => { clearTimeout(debounce); debounce = setTimeout(() => search(e.target.value.trim()), 350); });
+/* ---------- atualização ---------- */
+async function refresh(fit) {
+  const m = mode;
+  try {
+    if (m.type === 'nearby') {
+      const c = me ? { lat: me[0], lng: me[1] } : map.getCenter();
+      const d = await api('/api/nearby?lat=' + c.lat + '&lon=' + c.lng + '&raio=1000');
+      if (mode !== m) return;
+      drawBuses(d.buses, false); renderNearby(d);
+    } else if (m.type === 'line') {
+      const d = await api('/api/linha/' + m.cl + '/onibus?label=' + encodeURIComponent(m.label));
+      if (mode !== m) return;
+      drawBuses(d.buses, fit);
+      const el = $('#linfo');
+      if (el) el.textContent = d.buses.length ? d.buses.length + ' ônibus circulando agora' : 'Nenhum ônibus circulando agora';
+    } else {
+      const d = await api('/api/parada/' + m.cp + '/previsao');
+      if (mode !== m) return;
+      renderPrevision(d.linhas);
+    }
+  } catch (e) {
+    if (mode !== m) return;
+    if (m.type === 'nearby') sheet.innerHTML = errHtml(e.message);
+    else if (m.type === 'line') { const el = $('#linfo'); if (el) el.textContent = e.message; }
+    else { const el = $('#prev'); if (el) el.innerHTML = errHtml(e.message); }
+  }
+}
+function startLoop() { clearInterval(timer); timer = setInterval(() => refresh(false), 15000); }
 
+/* ---------- busca ---------- */
+const results = $('#results'), q = $('#q'), clearBtn = $('#clear');
+function showResults(html) { results.innerHTML = html; results.style.display = 'block'; }
+function hideResults() { results.style.display = 'none'; results.innerHTML = ''; q.blur(); }
+
+let seq = 0;
+async function search(text) {
+  const my = ++seq;
+  if (text.length < 2) { results.style.display = 'none'; return; }
+  showResults('<div class="msg" style="padding:14px">Buscando…</div>');
+  try {
+    const [ls, ps] = await Promise.all([api('/api/linhas?q=' + encodeURIComponent(text)), api('/api/paradas?q=' + encodeURIComponent(text))]);
+    if (my !== seq) return;
+    let h = '';
+    if (ls.length) {
+      h += '<div class="sec">Linhas</div>' + ls.map((l, i) =>
+        '<div class="row" data-l="' + i + '"><span class="led-tag">' + esc(l.letreiro) + '</span><div class="t"><b>' + esc(l.sl === 1 ? l.ts : l.tp) +
+        '</b><span>' + esc(l.tp) + ' &#8644; ' + esc(l.ts) + '</span></div></div>').join('');
+    }
+    if (ps.length) {
+      h += '<div class="sec">Paradas</div>' + ps.map((p, i) =>
+        '<div class="row" data-p="' + i + '"><span class="pin"></span><div class="t"><b>' + esc(p.nome) + '</b><span>' + esc(p.end) + '</span></div></div>').join('');
+    }
+    if (!h) h = '<div class="msg" style="padding:14px">Nada encontrado para "' + esc(text) + '".</div>';
+    showResults(h);
+    results.querySelectorAll('[data-l]').forEach(el => el.onclick = () => openLine(ls[+el.dataset.l]));
+    results.querySelectorAll('[data-p]').forEach(el => el.onclick = () => openStop(ps[+el.dataset.p]));
+  } catch (e) {
+    if (my === seq) showResults('<div style="padding:12px 14px">' + errHtml(e.message) + '</div>');
+  }
+}
+let debounce;
+q.addEventListener('input', () => {
+  clearBtn.style.display = q.value ? 'block' : 'none';
+  clearTimeout(debounce); debounce = setTimeout(() => search(q.value.trim()), 350);
+});
+clearBtn.onclick = () => { q.value = ''; clearBtn.style.display = 'none'; seq++; results.style.display = 'none'; q.focus(); };
+
+/* ---------- localização ---------- */
 function locate(initial) {
-  if (!navigator.geolocation) { if (initial) { refresh(false); startLoop(); } return; }
+  if (!navigator.geolocation) return;
   navigator.geolocation.getCurrentPosition(pos => {
     me = [pos.coords.latitude, pos.coords.longitude];
     if (meMarker) map.removeLayer(meMarker);
-    meMarker = L.circleMarker(me, { radius: 8, color: '#fff', weight: 3, fillColor: '#3b82f6', fillOpacity: 1 }).addTo(map);
+    meMarker = L.marker(me, { icon: L.divIcon({ className: '', html: '<div class="me"></div>', iconSize: [0, 0] }), interactive: false }).addTo(map);
     map.setView(me, 16);
     if (mode.type === 'nearby') refresh(false);
-  }, () => { if (initial) refresh(false); }, { enableHighAccuracy: true, timeout: 10000 });
-  if (initial) startLoop();
+  }, () => {}, { enableHighAccuracy: true, timeout: 10000 });
 }
 $('#loc').onclick = () => { if (mode.type !== 'nearby') backToNearby(); locate(false); };
 
-api('/api/status').then(s => {
-  if (!s.configured) {
-    const a = $('#alert');
-    a.textContent = 'Servidor sem token da SPTrans.';
-    a.style.display = 'block';
-  }
-}).catch(() => {});
-refresh(false);
-locate(true);
+api('/api/status').then(s => { if (s.demo) $('#demo').style.display = 'block'; }).catch(() => {});
+refresh(false); startLoop(); locate(true);
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 </script>
 </body>
