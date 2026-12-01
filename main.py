@@ -1,68 +1,154 @@
 """
-BusSP - app de ônibus em tempo real para São Paulo (MVP).
+BusSP - ônibus de São Paulo em tempo real (produção).
 
 Um único arquivo: API (FastAPI) + site/PWA embutido.
-- Sem SPTRANS_TOKEN  -> modo DEMO (dados fictícios, só para testar a interface)
-- Com SPTRANS_TOKEN  -> dados reais da API Olho Vivo da SPTrans
+Requer a variável de ambiente SPTRANS_TOKEN (API Olho Vivo da SPTrans).
 """
+import asyncio
+import logging
 import math
 import os
-import random
 import time
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-TOKEN = os.getenv("SPTRANS_TOKEN", "").strip()
-BASE = "http://api.olhovivo.sptrans.com.br/v2.1"
-DEMO = not TOKEN
-TZ = ZoneInfo("America/Sao_Paulo")
+log = logging.getLogger("uvicorn.error")
+
+TOKEN = os.getenv("SPTRANS_TOKEN", "").strip().strip('"').strip("'").strip()
+BASE = os.getenv("SPTRANS_BASE", "http://api.olhovivo.sptrans.com.br/v2.1").rstrip("/")
 SP_CENTER = (-23.5505, -46.6333)
 
-app = FastAPI(title="BusSP")
-client = httpx.AsyncClient(timeout=20)
+POS_TTL = 10          # segundos entre atualizações de /Posicao
+STALE_MAX = 300       # usa dado antigo por até 5 min se a SPTrans cair
+
+app = FastAPI(title="BusSP", docs_url=None, redoc_url=None)
+client = httpx.AsyncClient(
+    timeout=httpx.Timeout(25.0, connect=10.0),
+    follow_redirects=True,
+    headers={"User-Agent": "BusSP/1.0"},
+)
 _cache: dict = {}
-_session = {"ok": False}
+_session = {"ok": False, "err": ""}
+_login_lock = asyncio.Lock()
+_pos_lock = asyncio.Lock()
+_pos = {"ts": 0.0, "hr": None, "veic": []}
+
+if not TOKEN:
+    log.error("SPTRANS_TOKEN não definido: a API vai responder 503.")
 
 
 # ----------------------------------------------------------------------------
-# Acesso à API Olho Vivo (com login automático e cache curto)
+# Acesso à API Olho Vivo
 # ----------------------------------------------------------------------------
+def need_token():
+    if not TOKEN:
+        raise HTTPException(503, "Servidor sem token da SPTrans (defina SPTRANS_TOKEN)")
+
+
 async def _login() -> bool:
-    r = await client.post(f"{BASE}/Login/Autenticar", params={"token": TOKEN})
-    _session["ok"] = r.status_code == 200 and r.text.strip().lower() == "true"
-    return _session["ok"]
+    try:
+        r = await client.post(f"{BASE}/Login/Autenticar", params={"token": TOKEN})
+    except httpx.HTTPError as e:
+        _session.update(ok=False, err=f"Sem conexão com a SPTrans ({e.__class__.__name__})")
+        log.error("Login SPTrans falhou: %r", e)
+        return False
+
+    body = r.text.strip()
+    ok = r.status_code == 200 and body.lower() == "true"
+    if ok:
+        _session.update(ok=True, err="")
+        log.info("Login SPTrans OK")
+    else:
+        _session.update(ok=False, err=f"Login recusado pela SPTrans (HTTP {r.status_code}: {body[:60]!r})")
+        log.error("Login SPTrans recusado: %s %r", r.status_code, body[:200])
+    return ok
+
+
+async def _ensure_login():
+    if _session["ok"]:
+        return
+    async with _login_lock:
+        if not _session["ok"]:
+            await _login()
+    if not _session["ok"]:
+        raise HTTPException(502, _session["err"] or "Token da SPTrans inválido")
+
+
+async def _fetch(path: str, params: dict | None = None):
+    """GET autenticado na SPTrans, com relogin e uma nova tentativa."""
+    last = "SPTrans indisponível"
+    for _ in range(2):
+        await _ensure_login()
+        try:
+            r = await client.get(f"{BASE}{path}", params=params or {})
+        except httpx.HTTPError as e:
+            last = f"SPTrans fora do ar ({e.__class__.__name__})"
+            log.error("Erro em %s: %r", path, e)
+            continue
+        if r.status_code in (401, 403):
+            _session["ok"] = False
+            last = "Sessão da SPTrans expirada"
+            continue
+        if r.status_code >= 400:
+            log.error("SPTrans %s -> HTTP %s", path, r.status_code)
+            raise HTTPException(502, f"SPTrans respondeu HTTP {r.status_code}")
+        try:
+            data = r.json()
+        except ValueError:
+            log.error("Resposta inválida em %s: %r", path, r.text[:200])
+            raise HTTPException(502, "Resposta inválida da SPTrans")
+        if isinstance(data, dict) and "authorization has been denied" in str(data.get("Message", "")).lower():
+            _session["ok"] = False
+            last = "Sessão da SPTrans expirada"
+            continue
+        return data
+    raise HTTPException(502, last)
 
 
 async def sptrans(path: str, params: dict | None = None, ttl: int = 0):
+    """Chamada com cache; se a SPTrans falhar, devolve o último dado conhecido."""
     params = params or {}
     key = (path, tuple(sorted(params.items())))
     now = time.time()
     hit = _cache.get(key)
     if ttl and hit and now - hit[0] < ttl:
         return hit[1]
+    try:
+        data = await _fetch(path, params)
+    except HTTPException:
+        if hit and now - hit[0] < STALE_MAX:
+            return hit[1]
+        raise
+    if ttl:
+        if len(_cache) > 300:
+            _cache.clear()
+        _cache[key] = (now, data)
+    return data
 
-    for _ in range(2):
-        if not _session["ok"] and not await _login():
-            raise HTTPException(502, "Token da SPTrans inválido ou sem resposta")
+
+async def get_positions() -> dict:
+    """Posição de todos os ônibus (compacta e compartilhada entre usuários)."""
+    if time.time() - _pos["ts"] < POS_TTL:
+        return _pos
+    async with _pos_lock:
+        if time.time() - _pos["ts"] < POS_TTL:
+            return _pos
         try:
-            r = await client.get(f"{BASE}{path}", params=params)
-        except httpx.HTTPError:
-            raise HTTPException(502, "SPTrans fora do ar, tente de novo")
-        if r.status_code == 401:
-            _session["ok"] = False
-            continue
-        r.raise_for_status()
-        data = r.json()
-        if ttl:
-            if len(_cache) > 200:
-                _cache.clear()
-            _cache[key] = (now, data)
-        return data
-    raise HTTPException(502, "Não consegui autenticar na SPTrans")
+            data = await _fetch("/Posicao")
+        except HTTPException:
+            if _pos["veic"] and time.time() - _pos["ts"] < STALE_MAX:
+                return _pos
+            raise
+        veic = []
+        for line in data.get("l", []):
+            c = line.get("c", "")
+            d = line.get("lt0") or ""
+            for v in line.get("vs", []):
+                veic.append((c, d, v.get("p"), bool(v.get("a")), v["py"], v["px"]))
+        _pos.update(ts=time.time(), hr=data.get("hr"), veic=veic)
+        return _pos
 
 
 def dist_m(lat1, lon1, lat2, lon2) -> float:
@@ -73,112 +159,85 @@ def dist_m(lat1, lon1, lat2, lon2) -> float:
 
 
 # ----------------------------------------------------------------------------
-# Dados de demonstração
-# ----------------------------------------------------------------------------
-DEMO_LINES = [
-    {"cl": 1, "letreiro": "8000-10", "sl": 1, "tp": "TERM. PQ. D. PEDRO II", "ts": "TERM. LAPA"},
-    {"cl": 2, "letreiro": "875A-10", "sl": 1, "tp": "TERM. PQ. D. PEDRO II", "ts": "JD. ELIANA"},
-    {"cl": 3, "letreiro": "3091-10", "sl": 1, "tp": "TERM. SACOMA", "ts": "TERM. SANTO AMARO"},
-    {"cl": 4, "letreiro": "5111-10", "sl": 1, "tp": "TERM. VARGINHA", "ts": "METRO SANTANA"},
-    {"cl": 5, "letreiro": "N631-11", "sl": 1, "tp": "TERM. PQ. D. PEDRO II", "ts": "VILA NOVA CACHOEIRINHA"},
-]
-DEMO_STOPS = [
-    {"cp": 100, "nome": "Av. Paulista, 1000", "end": "Av. Paulista", "lat": -23.5645, "lon": -46.6520},
-    {"cp": 101, "nome": "Metrô Brigadeiro", "end": "Av. Brigadeiro Luís Antônio", "lat": -23.5707, "lon": -46.6455},
-    {"cp": 102, "nome": "Term. Pq. D. Pedro II", "end": "Pq. D. Pedro II", "lat": -23.5453, "lon": -46.6285},
-]
-
-
-def demo_buses(lat: float, lon: float, n: int = 16, label: str | None = None):
-    t = time.time()
-    out = []
-    for i in range(n):
-        r = random.Random(i * 7919)
-        line = DEMO_LINES[i % len(DEMO_LINES)]
-        out.append({
-            "l": label or line["letreiro"],
-            "d": line["ts"],
-            "p": 10000 + i,
-            "lat": lat + r.uniform(-0.007, 0.007) + math.sin(t / 50 + i) * 0.0006,
-            "lon": lon + r.uniform(-0.007, 0.007) + math.cos(t / 50 + i) * 0.0006,
-            "acess": bool(i % 2),
-        })
-    return out
-
-
-def demo_prevision(cp: int):
-    now = datetime.now(TZ)
-    linhas = []
-    for i, line in enumerate(DEMO_LINES[:4]):
-        mins = sorted(random.Random(cp * 31 + i).sample(range(2, 25), 2))
-        linhas.append({
-            "linha": line["letreiro"],
-            "destino": line["ts"],
-            "previsoes": [(now + timedelta(minutes=m)).strftime("%H:%M") for m in mins],
-        })
-    return linhas
-
-
-# ----------------------------------------------------------------------------
 # API
 # ----------------------------------------------------------------------------
+@app.get("/health")
+async def health():
+    return {"ok": True}
+
+
 @app.get("/api/status")
 async def status():
-    return {"demo": DEMO, "center": SP_CENTER}
+    return {"configured": bool(TOKEN), "session": _session["ok"], "center": SP_CENTER}
+
+
+@app.get("/api/debug")
+async def debug():
+    """Diagnóstico: IP de saída do servidor e teste de login em HTTP e HTTPS."""
+    info: dict = {"token_len": len(TOKEN), "base": BASE}
+    try:
+        r = await client.get("https://api.ipify.org", timeout=8)
+        info["ip_servidor"] = r.text.strip()
+    except Exception as e:
+        info["ip_servidor"] = f"erro: {e.__class__.__name__}"
+    if not TOKEN:
+        info["erro"] = "SPTRANS_TOKEN não está definido"
+        return info
+    for name, base in (("http", "http://api.olhovivo.sptrans.com.br/v2.1"),
+                       ("https", "https://api.olhovivo.sptrans.com.br/v2.1")):
+        try:
+            async with httpx.AsyncClient(timeout=15) as c:
+                r = await c.post(f"{base}/Login/Autenticar", params={"token": TOKEN})
+                res = {"status": r.status_code, "body": r.text[:120]}
+                if r.text.strip().lower() == "true":
+                    r2 = await c.get(f"{base}/Linha/Buscar", params={"termosBusca": "8000"})
+                    res["linha_status"] = r2.status_code
+                    res["linha_amostra"] = r2.text[:150]
+        except Exception as e:
+            res = {"erro": repr(e)}
+        info[name] = res
+    return info
 
 
 @app.get("/api/nearby")
 async def nearby(lat: float, lon: float, raio: int = Query(1000, ge=100, le=5000)):
     """Ônibus num raio (metros) ao redor do ponto."""
-    if DEMO:
-        buses = demo_buses(lat, lon)
-        return {"demo": True, "buses": buses}
-
-    data = await sptrans("/Posicao", ttl=10)
+    need_token()
+    pos = await get_positions()
     found = []
-    for line in data.get("l", []):
-        destino = line.get("lt0") or ""
-        for v in line.get("vs", []):
-            d = dist_m(lat, lon, v["py"], v["px"])
-            if d <= raio:
-                found.append({
-                    "l": line.get("c", ""),
-                    "d": destino,
-                    "p": v.get("p"),
-                    "lat": v["py"],
-                    "lon": v["px"],
-                    "acess": bool(v.get("a")),
-                    "dist": round(d),
-                })
+    for c, d, p, a, py, px in pos["veic"]:
+        dist = dist_m(lat, lon, py, px)
+        if dist <= raio:
+            found.append({"l": c, "d": d, "p": p, "lat": py, "lon": px, "acess": a, "dist": round(dist)})
     found.sort(key=lambda b: b["dist"])
-    return {"demo": False, "hr": data.get("hr"), "buses": found[:150]}
+    return {"hr": pos["hr"], "buses": found[:150]}
 
 
 @app.get("/api/linhas")
 async def linhas(q: str = Query(..., min_length=2)):
-    if DEMO:
-        ql = q.lower()
-        return [l for l in DEMO_LINES if ql in l["letreiro"].lower() or ql in l["ts"].lower() or ql in l["tp"].lower()]
+    need_token()
     data = await sptrans("/Linha/Buscar", {"termosBusca": q}, ttl=300)
-    return [
-        {
+    out = []
+    for l in data[:30]:
+        try:
+            letreiro = f'{l["lt"]}-{int(l["tl"]):02d}'
+        except (KeyError, TypeError, ValueError):
+            letreiro = str(l.get("lt", ""))
+        out.append({
             "cl": l["cl"],
-            "letreiro": f'{l["lt"]}-{int(l["tl"]):02d}',
-            "sl": l["sl"],
+            "letreiro": letreiro,
+            "sl": l.get("sl", 1),
             "tp": l.get("tp", ""),
             "ts": l.get("ts", ""),
-        }
-        for l in data[:30]
-    ]
+        })
+    return out
 
 
 @app.get("/api/linha/{cl}/onibus")
 async def onibus_da_linha(cl: int, label: str = ""):
-    if DEMO:
-        return {"demo": True, "buses": demo_buses(*SP_CENTER, n=6, label=label or None)}
+    need_token()
     data = await sptrans("/Posicao/Linha", {"codigoLinha": cl}, ttl=8)
     return {
-        "demo": False,
         "hr": data.get("hr"),
         "buses": [
             {"l": label, "p": v.get("p"), "lat": v["py"], "lon": v["px"], "acess": bool(v.get("a"))}
@@ -189,9 +248,7 @@ async def onibus_da_linha(cl: int, label: str = ""):
 
 @app.get("/api/paradas")
 async def paradas(q: str = Query(..., min_length=2)):
-    if DEMO:
-        ql = q.lower()
-        return [s for s in DEMO_STOPS if ql in s["nome"].lower() or ql in s["end"].lower()]
+    need_token()
     data = await sptrans("/Parada/Buscar", {"termosBusca": q}, ttl=300)
     return [
         {"cp": s["cp"], "nome": s.get("np", ""), "end": s.get("ed", ""), "lat": s["py"], "lon": s["px"]}
@@ -201,16 +258,15 @@ async def paradas(q: str = Query(..., min_length=2)):
 
 @app.get("/api/parada/{cp}/previsao")
 async def previsao(cp: int):
-    if DEMO:
-        return {"demo": True, "linhas": demo_prevision(cp)}
+    need_token()
     data = await sptrans("/Previsao/Parada", {"codigoParada": cp}, ttl=15)
     p = data.get("p") or {}
-    linhas_out = []
+    out = []
     for l in p.get("l", []):
         horarios = [v.get("t") for v in l.get("vs", []) if v.get("t")]
-        linhas_out.append({"linha": l.get("c", ""), "destino": l.get("lt0", ""), "previsoes": horarios[:3]})
-    linhas_out.sort(key=lambda x: x["previsoes"][0] if x["previsoes"] else "99:99")
-    return {"demo": False, "hr": data.get("hr"), "linhas": linhas_out}
+        out.append({"linha": l.get("c", ""), "destino": l.get("lt0", ""), "previsoes": horarios[:3]})
+    out.sort(key=lambda x: x["previsoes"][0] if x["previsoes"] else "99:99")
+    return {"hr": data.get("hr"), "linhas": out}
 
 
 # ----------------------------------------------------------------------------
@@ -247,9 +303,11 @@ async def icon():
 @app.get("/sw.js")
 async def sw():
     js = """
-const CACHE = 'bussp-v1';
+const CACHE = 'bussp-v3';
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.add('/')).catch(()=>{})); self.skipWaiting(); });
-self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('activate', e => e.waitUntil(
+  caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())
+));
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET' || new URL(e.request.url).pathname.startsWith('/api/')) return;
   e.respondWith(fetch(e.request).catch(() => caches.match(e.request).then(r => r || caches.match('/'))));
@@ -258,7 +316,7 @@ self.addEventListener('fetch', e => {
     return Response(js, media_type="application/javascript", headers={"Service-Worker-Allowed": "/"})
 
 
-@app.get("/", response_class=HTMLResponse)
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 async def home():
     return HTML
 
@@ -279,7 +337,7 @@ HTML = r"""<!doctype html>
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
   html,body { height:100%; margin:0; background:var(--bg); color:var(--txt); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
   #map { position:fixed; inset:0; z-index:0; }
-  #demo { position:fixed; top:0; left:0; right:0; z-index:1000; background:#f59e0b; color:#111; text-align:center; font-size:12px; padding:5px 8px; display:none; }
+  #alert { position:fixed; top:0; left:0; right:0; z-index:1000; background:#b91c1c; color:#fff; text-align:center; font-size:12px; padding:5px 8px; display:none; }
   #sheet { position:fixed; left:0; right:0; bottom:0; z-index:1000; background:var(--bg); border-top-left-radius:18px; border-top-right-radius:18px;
            box-shadow:0 -6px 24px rgba(0,0,0,.4); max-height:56vh; display:flex; flex-direction:column; padding-bottom:env(safe-area-inset-bottom); }
   #grab { width:42px; height:4px; background:var(--line); border-radius:4px; margin:8px auto 4px; }
@@ -297,12 +355,13 @@ HTML = r"""<!doctype html>
   .time { background:#0b3b22; color:#86efac; border-radius:8px; padding:2px 8px; font-weight:600; font-size:14px; }
   .chip { display:inline-flex; align-items:center; gap:6px; background:var(--card); border:1px solid var(--acc); border-radius:20px; padding:6px 12px; margin:2px 2px 8px 0; font-size:14px; }
   .msg { color:var(--mut); text-align:center; padding:14px 6px; font-size:14px; }
+  .msg.err { color:#fca5a5; }
   .bus { background:var(--acc); color:#052e16; font-weight:700; font-size:11px; border:2px solid #052e16; border-radius:8px; padding:1px 4px; white-space:nowrap; transform:translate(-50%,-50%); position:absolute; }
   .leaflet-div-icon { background:none; border:none; }
 </style>
 </head>
 <body>
-<div id="demo">Modo demonstração: dados fictícios. Configure o token da SPTrans para ver ônibus reais.</div>
+<div id="alert"></div>
 <div id="map"></div>
 <div id="sheet">
   <div id="grab"></div>
@@ -310,7 +369,7 @@ HTML = r"""<!doctype html>
     <input id="q" type="search" placeholder="Linha (ex.: 8000) ou parada" autocomplete="off">
     <button id="loc" title="Minha localização">&#9737;</button>
   </div>
-  <div id="content"><div class="msg">Mostrando ônibus perto de você. Busque uma linha ou parada acima.</div></div>
+  <div id="content"><div class="msg">Carregando ônibus perto de você...</div></div>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
@@ -331,9 +390,14 @@ L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
 busLayer.addTo(map); stopLayer.addTo(map);
 
 function esc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+
 async function api(path) {
   const r = await fetch(path);
-  if (!r.ok) throw new Error('Erro ' + r.status);
+  if (!r.ok) {
+    let msg = 'Erro ' + r.status;
+    try { const j = await r.json(); if (j.detail) msg = j.detail; } catch (e) {}
+    throw new Error(msg);
+  }
   return r.json();
 }
 
@@ -343,8 +407,12 @@ function drawBuses(buses, fit) {
   buses.forEach(b => {
     const icon = L.divIcon({ className: '', html: '<div class="bus">' + esc(b.l || '•') + '</div>', iconSize: [0, 0] });
     const m = L.marker([b.lat, b.lon], { icon });
-    m.bindPopup('<b>' + esc(b.l) + '</b>' + (b.d ? '<br>→ ' + esc(b.d) : '') +
-      '<br>Veículo ' + esc(b.p) + (b.acess ? '<br>♿ Acessível' : ''));
+    m.bindPopup(
+      '<b>' + esc(b.l) + '</b>' +
+      (b.d ? '<br>→ ' + esc(b.d) : '') +
+      '<br>Veículo ' + esc(b.p) +
+      (b.acess ? '<br>♿ Acessível' : '')
+    );
     busLayer.addLayer(m);
     pts.push([b.lat, b.lon]);
   });
@@ -364,13 +432,20 @@ async function refresh(fit) {
     } else if (mode.type === 'line') {
       const d = await api('/api/linha/' + mode.cl + '/onibus?label=' + encodeURIComponent(mode.label));
       drawBuses(d.buses, fit);
-      $('#linfo').textContent = d.buses.length ? d.buses.length + ' ônibus em circulação agora' : 'Nenhum ônibus em circulação agora';
+      const info = $('#linfo');
+      if (info) info.textContent = d.buses.length ? d.buses.length + ' ônibus em circulação agora' : 'Nenhum ônibus em circulação agora';
     } else if (mode.type === 'stop') {
       const d = await api('/api/parada/' + mode.cp + '/previsao');
       renderPrevision(d.linhas);
     }
   } catch (e) {
-    if (mode.type === 'nearby' && !content.querySelector('.item')) content.innerHTML = '<div class="msg">Não consegui carregar agora. Tentando de novo...</div>';
+    if (mode.type === 'nearby' && !content.querySelector('.item, .chip')) {
+      content.innerHTML = '<div class="msg err">' + esc(e.message) + '<br>Tentando de novo...</div>';
+    } else if (mode.type === 'line') {
+      const info = $('#linfo'); if (info) info.textContent = e.message;
+    } else if (mode.type === 'stop') {
+      const box = $('#prev'); if (box) box.innerHTML = '<div class="msg err">' + esc(e.message) + '</div>';
+    }
   }
 }
 
@@ -443,7 +518,8 @@ async function search(q) {
     content.querySelectorAll('[data-l]').forEach(el => el.onclick = () => openLine(ls[+el.dataset.l]));
     content.querySelectorAll('[data-p]').forEach(el => el.onclick = () => openStop(ps[+el.dataset.p]));
   } catch (e) {
-    content.innerHTML = '<div class="msg">Erro na busca. Tente de novo.</div>';
+    if (seq !== searchSeq) return;
+    content.innerHTML = '<div class="msg err">' + esc(e.message || 'Erro na busca. Tente de novo.') + '</div>';
   }
 }
 
@@ -463,7 +539,13 @@ function locate(initial) {
 }
 $('#loc').onclick = () => { if (mode.type !== 'nearby') backToNearby(); locate(false); };
 
-api('/api/status').then(s => { if (s.demo) $('#demo').style.display = 'block'; }).catch(() => {});
+api('/api/status').then(s => {
+  if (!s.configured) {
+    const a = $('#alert');
+    a.textContent = 'Servidor sem token da SPTrans (variável SPTRANS_TOKEN).';
+    a.style.display = 'block';
+  }
+}).catch(() => {});
 refresh(false);
 locate(true);
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
