@@ -1,26 +1,26 @@
 """
-BusSP - ônibus de São Paulo em tempo real (MVP, base).
+BusSP - ônibus de São Paulo em tempo real (MVP evoluído).
 
-Um único arquivo: API (FastAPI) + site/PWA embutido.
+Um único arquivo: API (FastAPI) + tracado real nas ruas + planejador + alertas + PWA embutido.
 
 Variáveis de ambiente (no Render > Environment):
   APILIB_TOKEN   token do portal oficial APILIB da Prefeitura (recomendado)
   SPTRANS_TOKEN  token do portal antigo da SPTrans (opcional)
 Sem nenhum dos dois, o app roda em modo DEMO (dados fictícios).
-
-Para ver por que a SPTrans está recusando o acesso, abra /api/debug no navegador.
 """
 import asyncio
 import math
 import os
 import random
 import time
+import uuid
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from pydantic import BaseModel
 
 APILIB_TOKEN = os.getenv("APILIB_TOKEN", "").strip()
 LEGACY_TOKEN = os.getenv("SPTRANS_TOKEN", "").strip()
@@ -28,35 +28,41 @@ DEMO = not (APILIB_TOKEN or LEGACY_TOKEN)
 
 GATEWAY_BASE = "https://gateway.apilib.prefeitura.sp.gov.br/sptrans/olhovivo/v2.1"
 LEGACY_BASE = "https://api.olhovivo.sptrans.com.br/v2.1"
+OSRM_BASE = "https://router.project-osrm.org/route/v1/driving"
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 
 TZ = ZoneInfo("America/Sao_Paulo")
 SP_CENTER = (-23.5505, -46.6333)
 
 app = FastAPI(title="BusSP")
-client = httpx.AsyncClient(timeout=httpx.Timeout(20, connect=10), follow_redirects=True)
+client = httpx.AsyncClient(
+    timeout=httpx.Timeout(20, connect=10),
+    follow_redirects=True,
+    headers={"User-Agent": "BusSP-PWA/1.0 (contato@bussp.app)"},
+)
 _cache: dict = {}
 _state = {"strategy": None, "legacy_logged": False}
+_alerts: dict[str, dict] = {}
 
-# Se só SPTRANS_TOKEN existir, tenta o modo antigo primeiro; com APILIB_TOKEN, o oficial primeiro.
 ORDER = ["apilib", "legacy"] if APILIB_TOKEN else ["legacy", "apilib"]
 
 
 # ----------------------------------------------------------------------------
-# Acesso à API Olho Vivo (dois caminhos possíveis, detecta o que funciona)
+# Acesso à API Olho Vivo
 # ----------------------------------------------------------------------------
 class UpstreamError(Exception):
     def __init__(self, msg: str, transient: bool = False):
         super().__init__(msg)
-        self.transient = transient  # falha passageira: vale tentar de novo
+        self.transient = transient
 
 
 async def _get(strategy: str, path: str, params: dict | None):
-    """Faz uma chamada e devolve o JSON, ou levanta UpstreamError com o motivo."""
     try:
         if strategy == "apilib":
             token = APILIB_TOKEN or LEGACY_TOKEN
             r = await client.get(
-                f"{GATEWAY_BASE}{path}", params=params,
+                f"{GATEWAY_BASE}{path}",
+                params=params,
                 headers={"Authorization": f"Bearer {token}"},
             )
         else:
@@ -65,7 +71,9 @@ async def _get(strategy: str, path: str, params: dict | None):
                 if not _state["legacy_logged"]:
                     lr = await client.post(f"{LEGACY_BASE}/Login/Autenticar", params={"token": token})
                     if lr.status_code != 200 or lr.text.strip().lower() != "true":
-                        raise UpstreamError(f"login recusado (HTTP {lr.status_code}, resposta: {lr.text.strip()[:40] or 'vazia'})")
+                        raise UpstreamError(
+                            f"login recusado (HTTP {lr.status_code}, resposta: {lr.text.strip()[:40] or 'vazia'})"
+                        )
                     _state["legacy_logged"] = True
                 r = await client.get(f"{LEGACY_BASE}{path}", params=params)
                 if r.status_code == 401 and attempt == 0:
@@ -88,9 +96,8 @@ async def _get(strategy: str, path: str, params: dict | None):
 
 
 async def sptrans(path: str, params: dict | None = None, ttl: int = 0):
-    """Chamada com cache curto, nova tentativa em falha passageira e dado antigo como reserva."""
     params = params or {}
-    key = (path, tuple(sorted(params.items())))
+    key = ("sptrans", path, tuple(sorted(params.items())))
     now = time.time()
     hit = _cache.get(key)
     if ttl and hit and now - hit[0] < ttl:
@@ -112,31 +119,77 @@ async def sptrans(path: str, params: dict | None = None, ttl: int = 0):
                 break
             _state["strategy"] = s
             if ttl:
-                if len(_cache) > 600:
+                if len(_cache) > 800:
                     _cache.clear()
                 _cache[key] = (now, data)
             return data
 
-    # Falhou: se houver um dado recente guardado, usa ele em vez de dar erro.
     if hit and now - hit[0] < max(ttl * 6, 180):
         return hit[1]
     raise HTTPException(502, " | ".join(errors))
 
 
 def dist_m(lat1, lon1, lat2, lon2) -> float:
-    """Distância aproximada em metros."""
     dy = (lat2 - lat1) * 111_320
     dx = (lon2 - lon1) * 111_320 * math.cos(math.radians(lat1))
     return math.hypot(dx, dy)
 
 
 async def stops_of_line(cl: int):
-    """Paradas de uma linha, na ordem do trajeto (guardadas por 6 horas)."""
     data = await sptrans("/Parada/BuscarParadasPorLinha", {"codigoLinha": cl}, ttl=21600)
     return [
         {"cp": s["cp"], "nome": s.get("np", ""), "end": s.get("ed", ""), "lat": s["py"], "lon": s["px"]}
         for s in data
     ]
+
+
+# ----------------------------------------------------------------------------
+# Traçado real nas ruas e avenidas (OSRM + cache)
+# ----------------------------------------------------------------------------
+async def road_geometry(points: list[tuple[float, float]]) -> list[list[float]]:
+    """
+    Recebe pontos [(lat, lon), ...] e devolve [[lat, lon], ...] seguindo as vias.
+    Em caso de falha externa ou poucos pontos, retorna os pontos originais.
+    """
+    fallback = [[lat, lon] for lat, lon in points]
+    if len(points) < 2:
+        return fallback
+
+    # Amostra até 45 pontos intermediários para respeitar limites de URL do OSRM público
+    if len(points) > 45:
+        step = (len(points) - 1) / 44
+        sampled = [points[round(i * step)] for i in range(45)]
+        sampled[-1] = points[-1]
+    else:
+        sampled = points
+
+    cache_key = ("osrm", tuple((round(a, 5), round(b, 5)) for a, b in sampled))
+    now = time.time()
+    hit = _cache.get(cache_key)
+    if hit and now - hit[0] < 86400:
+        return hit[1]
+
+    coords = ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in sampled)
+    try:
+        r = await client.get(
+            f"{OSRM_BASE}/{coords}",
+            params={"overview": "full", "geometries": "geojson"},
+            timeout=httpx.Timeout(8, connect=5),
+        )
+        if r.status_code == 200:
+            payload = r.json()
+            routes = payload.get("routes") or []
+            if routes:
+                raw_coords = routes[0]["geometry"]["coordinates"]  # [lon, lat]
+                snapped = [[pt[1], pt[0]] for pt in raw_coords]
+                if len(_cache) > 800:
+                    _cache.clear()
+                _cache[cache_key] = (now, snapped)
+                return snapped
+    except Exception:
+        pass
+
+    return fallback
 
 
 # ----------------------------------------------------------------------------
@@ -150,9 +203,10 @@ DEMO_LINES = [
     {"cl": 5, "letreiro": "N631-11", "sl": 1, "tp": "TERM. PQ. D. PEDRO II", "ts": "VILA NOVA CACHOEIRINHA"},
 ]
 DEMO_STOPS = [
-    {"cp": 100, "nome": "Av. Paulista, 1000", "end": "Av. Paulista", "lat": -23.5645, "lon": -46.6520},
+    {"cp": 100, "nome": "Av. Paulista, 1000", "end": "Av. Paulista, Bela Vista", "lat": -23.5645, "lon": -46.6520},
     {"cp": 101, "nome": "Metrô Brigadeiro", "end": "Av. Brigadeiro Luís Antônio", "lat": -23.5707, "lon": -46.6455},
-    {"cp": 102, "nome": "Term. Pq. D. Pedro II", "end": "Pq. D. Pedro II", "lat": -23.5453, "lon": -46.6285},
+    {"cp": 102, "nome": "Term. Pq. D. Pedro II", "end": "Pq. Dom Pedro II, Centro", "lat": -23.5453, "lon": -46.6285},
+    {"cp": 103, "nome": "Largo da Batata", "end": "Av. Faria Lima, Pinheiros", "lat": -23.5671, "lon": -46.6942},
 ]
 
 
@@ -179,7 +233,7 @@ def demo_prevision(cp: int):
     now = datetime.now(TZ)
     linhas = []
     for i, line in enumerate(DEMO_LINES[:4]):
-        mins = sorted(random.Random(cp * 31 + i).sample(range(2, 25), 2))
+        mins = sorted(random.Random(cp * 31 + i).sample(range(2, 22), 2))
         linhas.append({
             "linha": line["letreiro"],
             "destino": line["ts"],
@@ -188,32 +242,39 @@ def demo_prevision(cp: int):
     return linhas
 
 
-def demo_line_detail(label: str):
+async def demo_line_detail(label: str):
     now = datetime.now(TZ)
     t = time.time()
     stops = []
-    for i in range(10):
+    for i in range(8):
         stops.append({
-            "cp": 200 + i, "nome": f"Parada demo {i + 1}", "end": "Av. Paulista",
-            "lat": SP_CENTER[0] - 0.014 + i * 0.003,
-            "lon": SP_CENTER[1] - 0.025 + i * 0.005 + math.sin(i) * 0.002,
+            "cp": 200 + i,
+            "nome": f"Parada Paulista {i + 1}",
+            "end": "Av. Paulista, São Paulo",
+            "lat": -23.5700 + i * 0.0024,
+            "lon": -46.6560 + i * 0.0018,
             "eta": [],
         })
-    for i in (2, 4, 7):
-        stops[i]["eta"] = [(now + timedelta(minutes=3 + i * 2)).strftime("%H:%M"),
-                           (now + timedelta(minutes=13 + i * 2)).strftime("%H:%M")]
+    for i in (1, 3, 6):
+        stops[i]["eta"] = [
+            (now + timedelta(minutes=3 + i * 2)).strftime("%H:%M"),
+            (now + timedelta(minutes=12 + i * 2)).strftime("%H:%M"),
+        ]
+    route = await road_geometry([(s["lat"], s["lon"]) for s in stops])
     buses = []
-    for k, j in enumerate((1, 4, 7)):
+    for k, j in enumerate((1, 4, 6)):
         buses.append({
-            "l": label, "p": 10000 + k, "acess": bool(k % 2),
-            "lat": stops[j]["lat"] + math.sin(t / 40 + k) * 0.0008,
-            "lon": stops[j]["lon"] + math.cos(t / 40 + k) * 0.0008,
+            "l": label or "8000-10",
+            "p": 10000 + k,
+            "acess": bool(k % 2),
+            "lat": stops[j]["lat"] + math.sin(t / 40 + k) * 0.0004,
+            "lon": stops[j]["lon"] + math.cos(t / 40 + k) * 0.0004,
         })
-    return {"demo": True, "buses": buses, "stops": stops}
+    return {"demo": True, "buses": buses, "stops": stops, "route": route}
 
 
 # ----------------------------------------------------------------------------
-# API
+# API Base + Tracado Real
 # ----------------------------------------------------------------------------
 @app.get("/api/status")
 async def status():
@@ -222,13 +283,13 @@ async def status():
 
 @app.get("/api/debug")
 async def debug():
-    """Mostra o que a SPTrans responde para cada forma de acesso (sem revelar o token)."""
     info = {
         "demo": DEMO,
         "apilib_token_definido": bool(APILIB_TOKEN),
         "sptrans_token_definido": bool(LEGACY_TOKEN),
         "tamanho_token": len(APILIB_TOKEN or LEGACY_TOKEN),
         "caminho_ativo": _state["strategy"],
+        "alertas_ativos": len(_alerts),
         "testes": {},
     }
     if DEMO:
@@ -245,7 +306,6 @@ async def debug():
 
 @app.get("/api/nearby")
 async def nearby(lat: float, lon: float, raio: int = Query(1000, ge=100, le=5000)):
-    """Ônibus num raio (metros) ao redor do ponto."""
     if DEMO:
         return {"demo": True, "buses": demo_buses(lat, lon)}
 
@@ -272,11 +332,22 @@ async def nearby(lat: float, lon: float, raio: int = Query(1000, ge=100, le=5000
 
 @app.get("/api/paradas/perto")
 async def paradas_perto(lat: float, lon: float, raio: int = Query(400, ge=100, le=1500)):
-    """Paradas num raio (metros). Descobre pelas linhas que passam por perto."""
     if DEMO:
         out = []
-        for i, (dy, dx) in enumerate([(0.0012, 0.0008), (-0.0018, 0.0015), (0.0025, -0.001), (-0.002, -0.0022), (0.0032, 0.0028)]):
-            s = {"cp": 300 + i, "nome": f"Parada demo {i + 1}", "end": "Rua de demonstração", "lat": lat + dy, "lon": lon + dx}
+        for i, (dy, dx) in enumerate([
+            (0.0012, 0.0008),
+            (-0.0018, 0.0015),
+            (0.0025, -0.001),
+            (-0.002, -0.0022),
+            (0.0032, 0.0028),
+        ]):
+            s = {
+                "cp": 300 + i,
+                "nome": f"Parada demo {i + 1}",
+                "end": "Rua de demonstração, São Paulo",
+                "lat": lat + dy,
+                "lon": lon + dx,
+            }
             s["dist"] = round(dist_m(lat, lon, s["lat"], s["lon"]))
             out.append(s)
         return sorted(out, key=lambda s: s["dist"])
@@ -337,17 +408,19 @@ async def onibus_da_linha(cl: int, label: str = ""):
 
 @app.get("/api/linha/{cl}/detalhe")
 async def detalhe_da_linha(cl: int, label: str = ""):
-    """Tudo para a tela da linha: ônibus em circulação, paradas em ordem e próximas chegadas."""
     if DEMO:
-        return demo_line_detail(label)
+        return await demo_line_detail(label)
+
     stops = await stops_of_line(cl)
-    buses_data, prev_data = await asyncio.gather(
+    buses_data, prev_data, route = await asyncio.gather(
         sptrans("/Posicao/Linha", {"codigoLinha": cl}, ttl=8),
         sptrans("/Previsao/Linha", {"codigoLinha": cl}, ttl=10),
+        road_geometry([(s["lat"], s["lon"]) for s in stops]),
         return_exceptions=True,
     )
     if isinstance(buses_data, Exception):
         raise buses_data
+
     eta = {}
     if isinstance(prev_data, dict):
         for p in prev_data.get("ps", []) or []:
@@ -356,6 +429,7 @@ async def detalhe_da_linha(cl: int, label: str = ""):
                 eta[p.get("cp")] = times[:3]
     for s in stops:
         s["eta"] = eta.get(s["cp"], [])
+
     return {
         "demo": False,
         "hr": buses_data.get("hr"),
@@ -364,6 +438,7 @@ async def detalhe_da_linha(cl: int, label: str = ""):
             for v in buses_data.get("vs", [])
         ],
         "stops": stops,
+        "route": route if isinstance(route, list) else [[s["lat"], s["lon"]] for s in stops],
     }
 
 
@@ -394,6 +469,260 @@ async def previsao(cp: int):
 
 
 # ----------------------------------------------------------------------------
+# Planejador de Itinerário (A -> B)
+# ----------------------------------------------------------------------------
+@app.get("/api/geocode")
+async def geocode(q: str = Query(..., min_length=3)):
+    if DEMO:
+        ql = q.lower()
+        presets = [
+            {"label": "Av. Paulista, 1578 - Bela Vista, São Paulo", "lat": -23.5614, "lon": -46.6559},
+            {"label": "Pinheiros / Largo da Batata, São Paulo", "lat": -23.5671, "lon": -46.6942},
+            {"label": "Terminal Parque Dom Pedro II, Centro, São Paulo", "lat": -23.5453, "lon": -46.6285},
+            {"label": "Terminal Lapa, Lapa, São Paulo", "lat": -23.5218, "lon": -46.7024},
+            {"label": "Vila Mariana / Metrô Ana Rosa, São Paulo", "lat": -23.5818, "lon": -46.6382},
+        ]
+        matched = [p for p in presets if ql in p["label"].lower()]
+        return matched or presets[:3]
+
+    cache_key = ("geo", q.strip().lower())
+    now = time.time()
+    hit = _cache.get(cache_key)
+    if hit and now - hit[0] < 86400:
+        return hit[1]
+
+    try:
+        r = await client.get(
+            NOMINATIM_URL,
+            params={
+                "q": f"{q}, São Paulo, SP, Brasil",
+                "format": "json",
+                "limit": 5,
+                "addressdetails": 1,
+                "viewbox": "-46.83,-23.35,-46.36,-24.00",
+                "bounded": 0,
+            },
+            timeout=httpx.Timeout(10, connect=5),
+        )
+        r.raise_for_status()
+        items = r.json()
+        out = [
+            {
+                "label": it.get("display_name", q).split(", Brasil")[0],
+                "lat": float(it["lat"]),
+                "lon": float(it["lon"]),
+            }
+            for it in items
+        ]
+        if len(_cache) > 800:
+            _cache.clear()
+        _cache[cache_key] = (now, out)
+        return out
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"Erro ao buscar endereço: {e}")
+
+
+@app.get("/api/planejar")
+async def planejar(
+    olat: float,
+    olon: float,
+    dlat: float,
+    dlon: float,
+):
+    """
+    Calcula opções de trajeto entre origem (olat, olon) e destino (dlat, dlon):
+    - Caminhada direta se a distância for curta (< 1200 m)
+    - Linhas de ônibus com paradas próximas à origem e ao destino, com traçado nas ruas
+    """
+    walk_dist = round(dist_m(olat, olon, dlat, dlon))
+    walk_mins = max(1, round(walk_dist / 80))  # ~4.8 km/h
+    walk_geom = await road_geometry([(olat, olon), (dlat, dlon)])
+
+    options = []
+    if walk_dist <= 1300:
+        options.append({
+            "tipo": "walk",
+            "titulo": f"Caminhada direta ({walk_dist} m)",
+            "duracao_min": walk_mins,
+            "resumo": f"Siga a pé por ~{walk_mins} min até o destino.",
+            "legs": [
+                {
+                    "mode": "walk",
+                    "label": "A pé",
+                    "from": {"nome": "Origem", "lat": olat, "lon": olon},
+                    "to": {"nome": "Destino", "lat": dlat, "lon": dlon},
+                    "path": walk_geom,
+                }
+            ],
+        })
+
+    if DEMO:
+        line = DEMO_LINES[0]
+        p1 = (olat + (dlat - olat) * 0.2, olon + (dlon - olon) * 0.2)
+        p2 = (olat + (dlat - olat) * 0.8, olon + (dlon - olon) * 0.8)
+        bus_path = await road_geometry([p1, p2])
+        a_path = await road_geometry([(olat, olon), p1])
+        b_path = await road_geometry([p2, (dlat, dlon)])
+        bus_dist = dist_m(p1[0], p1[1], p2[0], p2[1])
+        bus_mins = max(4, round(bus_dist / 280)) + walk_mins
+        options.append({
+            "tipo": "bus_direct",
+            "titulo": f"Linha {line['letreiro']} → {line['ts']}",
+            "duracao_min": bus_mins,
+            "resumo": f"Caminhe até o ponto de embarque, pegue o {line['letreiro']} e siga até o destino.",
+            "legs": [
+                {"mode": "walk", "label": "Acesso a pé", "from": {"nome": "Origem", "lat": olat, "lon": olon}, "to": {"nome": "Embarque", "lat": p1[0], "lon": p1[1]}, "path": a_path},
+                {"mode": "bus", "label": line["letreiro"], "cl": line["cl"], "from": {"nome": "Embarque", "lat": p1[0], "lon": p1[1]}, "to": {"nome": "Desembarque", "lat": p2[0], "lon": p2[1]}, "path": bus_path},
+                {"mode": "walk", "label": "Caminhada final", "from": {"nome": "Desembarque", "lat": p2[0], "lon": p2[1]}, "to": {"nome": "Destino", "lat": dlat, "lon": dlon}, "path": b_path},
+            ],
+        })
+        return {"options": options}
+
+    # Modo real: busca linhas ativas próximas à origem e ao destino
+    pos = await sptrans("/Posicao", ttl=10)
+    orig_lines = {}
+    dest_lines = {}
+    for line in pos.get("l", []):
+        cl = line.get("cl")
+        if cl is None:
+            continue
+        vs = line.get("vs", [])
+        if not vs:
+            continue
+        d_o = min(dist_m(olat, olon, v["py"], v["px"]) for v in vs)
+        d_d = min(dist_m(dlat, dlon, v["py"], v["px"]) for v in vs)
+        if d_o <= 1800:
+            orig_lines[cl] = (line.get("c", ""), line.get("lt0", ""), d_o)
+        if d_d <= 1800:
+            dest_lines[cl] = (line.get("c", ""), line.get("lt0", ""), d_d)
+
+    common_cls = sorted(
+        set(orig_lines.keys()) & set(dest_lines.keys()),
+        key=lambda cl: orig_lines[cl][2] + dest_lines[cl][2],
+    )[:4]
+
+    for cl in common_cls:
+        try:
+            stops = await stops_of_line(cl)
+            if len(stops) < 2:
+                continue
+            s_orig = min(stops, key=lambda s: dist_m(olat, olon, s["lat"], s["lon"]))
+            s_dest = min(stops, key=lambda s: dist_m(dlat, dlon, s["lat"], s["lon"]))
+            idx_o = stops.index(s_orig)
+            idx_d = stops.index(s_dest)
+            if idx_o >= idx_d:
+                continue
+            seg_stops = stops[idx_o : idx_d + 1]
+            bus_path = await road_geometry([(s["lat"], s["lon"]) for s in seg_stops])
+            a_path = await road_geometry([(olat, olon), (s_orig["lat"], s_orig["lon"])])
+            b_path = await road_geometry([(s_dest["lat"], s_dest["lon"]), (dlat, dlon)])
+            seg_m = sum(
+                dist_m(seg_stops[i]["lat"], seg_stops[i]["lon"], seg_stops[i + 1]["lat"], seg_stops[i + 1]["lon"])
+                for i in range(len(seg_stops) - 1)
+            )
+            eta_min = max(3, round(seg_m / 260)) + max(1, round(dist_m(olat, olon, s_orig["lat"], s_orig["lon"]) / 80))
+            code, dest_name, _ = orig_lines[cl]
+            options.append({
+                "tipo": "bus_direct",
+                "titulo": f"Linha {code} → {dest_name}",
+                "duracao_min": eta_min,
+                "resumo": f"Embarque em {s_orig['nome']} e desça em {s_dest['nome']}.",
+                "legs": [
+                    {"mode": "walk", "label": "A pé até o ponto", "from": {"nome": "Origem", "lat": olat, "lon": olon}, "to": s_orig, "path": a_path},
+                    {"mode": "bus", "label": code, "cl": cl, "from": s_orig, "to": s_dest, "path": bus_path},
+                    {"mode": "walk", "label": "A pé até o destino", "from": s_dest, "to": {"nome": "Destino", "lat": dlat, "lon": dlon}, "path": b_path},
+                ],
+            })
+        except Exception:
+            continue
+
+    options.sort(key=lambda o: o["duracao_min"])
+    return {"options": options}
+
+
+# ----------------------------------------------------------------------------
+# Alertas (Chegada no ponto / Desembarque)
+# ----------------------------------------------------------------------------
+class AlertCreate(BaseModel):
+    kind: str = "arrival"  # "arrival" | "alight"
+    title: str
+    cp: int | None = None
+    line: str | None = None
+    threshold_min: int = 5
+    target_lat: float | None = None
+    target_lon: float | None = None
+    radius_m: int = 300
+
+
+@app.get("/api/alertas")
+async def list_alerts():
+    return {"alerts": list(_alerts.values())}
+
+
+@app.post("/api/alertas")
+async def create_alert(payload: AlertCreate):
+    aid = str(uuid.uuid4())[:8]
+    item = {
+        "id": aid,
+        "kind": payload.kind,
+        "title": payload.title,
+        "cp": payload.cp,
+        "line": payload.line,
+        "threshold_min": payload.threshold_min,
+        "target_lat": payload.target_lat,
+        "target_lon": payload.target_lon,
+        "radius_m": payload.radius_m,
+        "triggered": False,
+        "reason": None,
+        "created_at": datetime.now(TZ).strftime("%H:%M"),
+    }
+    _alerts[aid] = item
+    return item
+
+
+@app.delete("/api/alertas/{aid}")
+async def delete_alert(aid: str):
+    _alerts.pop(aid, None)
+    return {"ok": True}
+
+
+@app.get("/api/alertas/verificar")
+async def check_alerts():
+    """Avalia alertas de chegada com base nas previsões atuais da parada."""
+    now = datetime.now(TZ)
+    triggered_now = []
+
+    for aid, al in list(_alerts.items()):
+        if al["triggered"] or al["kind"] != "arrival" or not al.get("cp"):
+            continue
+        try:
+            prev = await previsao(al["cp"])
+            for l in prev.get("linhas", []):
+                if al.get("line") and al["line"].lower() not in (l.get("linha") or "").lower():
+                    continue
+                for hhmm in l.get("previsoes", []):
+                    try:
+                        h, m = map(int, hhmm.split(":"))
+                        target_dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+                        if target_dt < now - timedelta(minutes=1):
+                            target_dt += timedelta(days=1)
+                        diff_min = (target_dt - now).total_seconds() / 60.0
+                        if 0 <= diff_min <= al["threshold_min"]:
+                            al["triggered"] = True
+                            al["reason"] = f"Linha {l['linha']} prevista para {hhmm} (~{max(1, round(diff_min))} min)."
+                            triggered_now.append(al)
+                            break
+                    except ValueError:
+                        continue
+                if al["triggered"]:
+                    break
+        except Exception:
+            continue
+
+    return {"triggered": triggered_now, "alerts": list(_alerts.values())}
+
+
+# ----------------------------------------------------------------------------
 # PWA (site instalável)
 # ----------------------------------------------------------------------------
 @app.get("/manifest.json")
@@ -401,7 +730,7 @@ async def manifest():
     return JSONResponse({
         "name": "BusSP",
         "short_name": "BusSP",
-        "description": "Ônibus de São Paulo em tempo real",
+        "description": "Ônibus de São Paulo em tempo real, rotas nas ruas e alertas",
         "start_url": "/",
         "display": "standalone",
         "background_color": "#0b0d10",
@@ -425,7 +754,7 @@ async def icon():
 @app.get("/sw.js")
 async def sw():
     js = """
-const CACHE = 'bussp-v3';
+const CACHE = 'bussp-v4';
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.add('/')).catch(()=>{})); self.skipWaiting(); });
 self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', e => {
@@ -456,11 +785,12 @@ HTML = r"""<!doctype html>
 <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
 <style>
-  :root { --ink:#0b0d10; --panel:#14181d; --panel2:#1b2127; --line:#2a3139; --text:#e8eaed; --mut:#8b94a0; --amber:#ffb000; --blue:#4da3ff; --red:#ff7a6b; }
+  :root { --ink:#0b0d10; --panel:#14181d; --panel2:#1b2127; --line:#2a3139; --text:#e8eaed; --mut:#8b94a0; --amber:#ffb000; --blue:#4da3ff; --red:#ff7a6b; --ok:#38d399; }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
   html, body { height:100%; margin:0; background:var(--ink); color:var(--text); font:400 16px/1.35 'Barlow', system-ui, sans-serif; }
-  button { font-family:inherit; cursor:pointer; }
-  button:focus-visible, input:focus-visible { outline:2px solid var(--amber); outline-offset:2px; }
+  button, input, select { font-family:inherit; }
+  button { cursor:pointer; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline:2px solid var(--amber); outline-offset:2px; }
 
   #map { position:fixed; inset:0; background:var(--ink); }
   .leaflet-container { background:var(--ink); font-family:inherit; }
@@ -476,8 +806,11 @@ HTML = r"""<!doctype html>
   #q { flex:1; min-width:0; background:none; border:0; outline:0; color:var(--text); font:500 17px 'Barlow', sans-serif; }
   #q::placeholder { color:var(--mut); }
   #clear { display:none; width:38px; height:38px; border:0; border-radius:12px; background:none; color:var(--mut); font-size:22px; }
-  #demo { display:none; margin-top:8px; width:max-content; max-width:100%; background:var(--amber); color:#000; font-weight:600; font-size:13px; border-radius:20px; padding:4px 12px; }
-  #results { display:none; margin-top:8px; max-height:52vh; overflow:auto; background:rgba(20,24,29,.97); border:1px solid var(--line); border-radius:16px; box-shadow:0 12px 32px rgba(0,0,0,.5); }
+  .top-pills { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
+  .pill { background:rgba(20,24,29,.94); color:var(--text); border:1px solid var(--line); border-radius:20px; padding:5px 12px; font-size:13px; font-weight:500; }
+  .pill.active { background:var(--amber); color:#000; border-color:var(--amber); font-weight:600; }
+  #demo { display:none; background:var(--amber); color:#000; font-weight:600; font-size:13px; border-radius:20px; padding:5px 12px; }
+  #results { display:none; margin-top:8px; max-height:50vh; overflow:auto; background:rgba(20,24,29,.97); border:1px solid var(--line); border-radius:16px; box-shadow:0 12px 32px rgba(0,0,0,.5); }
 
   .sec { color:var(--mut); font-size:13px; font-weight:500; padding:12px 14px 4px; }
   .row { display:flex; align-items:center; gap:12px; padding:11px 14px; border-bottom:1px solid var(--line); cursor:pointer; }
@@ -491,8 +824,8 @@ HTML = r"""<!doctype html>
 
   .led-tag { flex:none; font:700 18px/1.3 'Barlow Condensed', sans-serif; background:#000; color:var(--amber); border:1px solid #5a4000; border-radius:7px; padding:0 8px; white-space:nowrap; text-shadow:0 0 6px rgba(255,176,0,.5); }
 
-  #sheet { position:fixed; z-index:1000; left:10px; right:10px; bottom:calc(10px + env(safe-area-inset-bottom)); max-height:44vh; display:flex; flex-direction:column;
-           background:rgba(20,24,29,.95); -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px); border:1px solid var(--line); border-radius:22px; box-shadow:0 -4px 30px rgba(0,0,0,.5); }
+  #sheet { position:fixed; z-index:1000; left:10px; right:10px; bottom:calc(10px + env(safe-area-inset-bottom)); max-height:48vh; display:flex; flex-direction:column;
+           background:rgba(20,24,29,.96); -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px); border:1px solid var(--line); border-radius:22px; box-shadow:0 -4px 30px rgba(0,0,0,.5); }
   #sheetBody { overflow:auto; padding:16px 16px 8px; }
   #sheetBody .row { padding:10px 2px; }
   .foot { padding:0 16px 10px; font-size:11px; color:#5d6670; }
@@ -521,6 +854,22 @@ HTML = r"""<!doctype html>
   .times { display:flex; gap:6px; flex:none; }
   .time { font:700 18px/1.2 'Barlow Condensed', sans-serif; color:var(--amber); background:#1d1600; border-radius:7px; padding:1px 8px; }
 
+  .field { display:flex; gap:8px; margin-bottom:8px; }
+  .field input, .field select { flex:1; min-width:0; background:var(--panel2); color:var(--text); border:1px solid var(--line); border-radius:12px; padding:9px 12px; font-size:14px; }
+  .btn-amber { background:var(--amber); color:#000; border:0; border-radius:12px; padding:9px 14px; font-weight:600; font-size:14px; }
+  .btn-sub { background:var(--panel2); color:var(--text); border:1px solid var(--line); border-radius:12px; padding:9px 12px; font-size:13px; }
+  .geo-list { background:var(--panel2); border:1px solid var(--line); border-radius:12px; margin-bottom:8px; max-height:140px; overflow:auto; }
+  .geo-item { padding:8px 12px; border-bottom:1px solid var(--line); font-size:13px; cursor:pointer; }
+  .geo-item:last-child { border-bottom:0; }
+  .opt-card { background:var(--panel2); border:1px solid var(--line); border-radius:14px; padding:11px 12px; margin-bottom:8px; cursor:pointer; }
+  .opt-card:hover { border-color:var(--amber); }
+  .opt-top { display:flex; justify-content:space-between; align-items:center; font-weight:600; }
+  .opt-badge { font-family:'Barlow Condensed',sans-serif; font-size:16px; color:var(--amber); }
+
+  .alert-card { display:flex; align-items:center; justify-content:space-between; gap:10px; background:var(--panel2); border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin-bottom:8px; }
+  .alert-card.fired { border-color:var(--ok); }
+  .alert-del { background:none; border:1px solid var(--line); color:var(--red); border-radius:8px; padding:4px 8px; font-size:12px; }
+
   .msg { color:var(--mut); padding:6px 2px 12px; font-size:15px; }
   .err { padding:2px 2px 12px; }
   .err b { display:block; color:var(--red); font-weight:600; }
@@ -545,7 +894,12 @@ HTML = r"""<!doctype html>
     <input id="q" type="search" placeholder="Linha ou parada" autocomplete="off" enterkeyhint="search">
     <button id="clear" aria-label="Limpar busca">&times;</button>
   </div>
-  <div id="demo">Modo demonstração: dados fictícios</div>
+  <div class="top-pills">
+    <button class="pill active" id="tabNearby">Por perto</button>
+    <button class="pill" id="tabPlan">Rota A → B</button>
+    <button class="pill" id="tabAlerts">Alertas</button>
+    <div id="demo">Modo demonstração</div>
+  </div>
   <div id="results"></div>
 </div>
 
@@ -554,17 +908,19 @@ HTML = r"""<!doctype html>
     <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
   </button>
   <div id="sheetBody"><div class="msg">Carregando ônibus por perto…</div></div>
-  <div class="foot">&copy; OpenStreetMap contributors</div>
+  <div class="foot">&copy; OpenStreetMap contributors &bull; Rotas via OSRM</div>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
 <script>
 const $ = s => document.querySelector(s);
 const sheet = $('#sheetBody');
-let me = null, meMarker = null, timer = null;
-let mode = { type: 'nearby' };               // nearby | line | stop
+let me = null, meMarker = null, timer = null, watchId = null;
+let mode = { type: 'nearby' };               // nearby | line | stop | planner | alerts
 let lastNearby = null, nearFail = 0;
 let nearStops = [], lastStopsAt = 0, lastStopsPos = null;
+let alertsCache = [];
+const notifiedIds = new Set();
 
 const routeLayer = L.layerGroup(), nearLayer = L.layerGroup(), stopLayer = L.layerGroup(), busLayer = L.layerGroup();
 const map = L.map('map', { zoomControl: false, attributionControl: false }).setView([-23.5505, -46.6333], 15);
@@ -577,9 +933,15 @@ function esc(s) { const d = document.createElement('div'); d.textContent = s == 
 const short = l => String(l || '').split('-')[0];
 const errHtml = msg => '<div class="err"><b>A SPTrans não respondeu.</b><span>' + esc(msg) + '</span></div>';
 
-async function api(path) {
+function setActiveTab(name) {
+  $('#tabNearby').classList.toggle('active', name === 'nearby');
+  $('#tabPlan').classList.toggle('active', name === 'planner');
+  $('#tabAlerts').classList.toggle('active', name === 'alerts');
+}
+
+async function api(path, opts = {}) {
   let r;
-  try { r = await fetch(path); } catch (e) { throw new Error('Sem conexão com o servidor do BusSP.'); }
+  try { r = await fetch(path, opts); } catch (e) { throw new Error('Sem conexão com o servidor do BusSP.'); }
   if (!r.ok) {
     let m = 'Erro ' + r.status;
     try { const j = await r.json(); if (j.detail) m = j.detail; } catch (e) {}
@@ -588,7 +950,7 @@ async function api(path) {
   return r.json();
 }
 
-/* ---------- favoritos (ficam salvos no celular) ---------- */
+/* ---------- favoritos ---------- */
 const FKEY = 'bussp:fav';
 function favs() { try { return JSON.parse(localStorage.getItem(FKEY) || '[]'); } catch (e) { return []; } }
 function saveFavs(a) { try { localStorage.setItem(FKEY, JSON.stringify(a.slice(0, 20))); } catch (e) {} }
@@ -610,7 +972,7 @@ function bindStar(f) {
 /* ---------- mapa ---------- */
 function fitTo(pts) {
   if (!pts.length) return;
-  map.fitBounds(pts, { paddingTopLeft: [30, 90], paddingBottomRight: [30, Math.round(innerHeight * 0.46)], maxZoom: 16 });
+  map.fitBounds(pts, { paddingTopLeft: [30, 110], paddingBottomRight: [30, Math.round(innerHeight * 0.5)], maxZoom: 16 });
 }
 function clearMap() { busLayer.clearLayers(); stopLayer.clearLayers(); routeLayer.clearLayers(); nearLayer.clearLayers(); }
 
@@ -624,10 +986,12 @@ function drawBuses(buses) {
   });
 }
 
-function drawRoute(stops) {
+function drawRoute(stops, exactPoly) {
   routeLayer.clearLayers();
-  if (!stops.length) return;
-  L.polyline(stops.map(s => [s.lat, s.lon]), { color: '#ffb000', weight: 3, opacity: 0.45 }).addTo(routeLayer);
+  const linePts = (exactPoly && exactPoly.length > 1) ? exactPoly : stops.map(s => [s.lat, s.lon]);
+  if (linePts.length > 1) {
+    L.polyline(linePts, { color: '#ffb000', weight: 4, opacity: 0.85 }).addTo(routeLayer);
+  }
   stops.forEach(s => L.circleMarker([s.lat, s.lon], { radius: 5, color: '#ffb000', weight: 2, fillColor: '#0b0d10', fillOpacity: 1 })
     .on('click', () => openStop(s)).addTo(routeLayer));
 }
@@ -691,6 +1055,7 @@ async function loadNearStops(force) {
 }
 
 function backToNearby() {
+  setActiveTab('nearby');
   mode = { type: 'nearby' };
   clearMap();
   if (lastNearby) { drawBuses(lastNearby.buses); drawNearStops(); renderNearby(lastNearby); }
@@ -703,11 +1068,12 @@ const BACK = '<button class="back" id="back" aria-label="Voltar"><svg width="20"
 
 function openLine(l) {
   hideResults();
+  setActiveTab('nearby');
   const fav = { t: 'line', cl: l.cl, letreiro: l.letreiro, tp: l.tp || '', ts: l.ts || '' };
   mode = { type: 'line', cl: l.cl, label: l.letreiro, loaded: false, fail: 0 };
   clearMap();
   sheet.innerHTML = '<div class="head">' + BACK + '<span class="led-tag">' + esc(l.letreiro) + '</span><div class="grow"><div class="title">' +
-    esc(l.ts || l.tp || 'Linha') + '</div><div class="sub" id="linfo">Carregando…</div></div>' + starBtn(fav) + '</div><div id="lstops"></div>';
+    esc(l.ts || l.tp || 'Linha') + '</div><div class="sub" id="linfo">Carregando traçado…</div></div>' + starBtn(fav) + '</div><div id="lstops"></div>';
   $('#back').onclick = backToNearby;
   bindStar(fav);
   refresh(true); startLoop();
@@ -716,7 +1082,7 @@ function openLine(l) {
 function renderLineStops(d) {
   const box = $('#lstops'); if (!box) return;
   const withEta = d.stops.filter(s => s.eta && s.eta.length).sort((a, b) => a.eta[0].localeCompare(b.eta[0])).slice(0, 8);
-  if (!withEta.length) { box.innerHTML = '<div class="msg">Sem previsão de chegada nas paradas agora. As paradas da linha estão no mapa.</div>'; return; }
+  if (!withEta.length) { box.innerHTML = '<div class="msg">Sem previsão de chegada nas paradas agora. O traçado da linha está no mapa.</div>'; return; }
   box.innerHTML = '<div class="lab first">Próximas chegadas</div>' + withEta.map((s, i) =>
     '<div class="row" data-s="' + i + '"><span class="pin"></span><div class="t"><b>' + esc(s.nome) + '</b><span>' + esc(s.end) + '</span></div>' +
     '<span class="times">' + s.eta.map(t => '<span class="time">' + esc(t) + '</span>').join('') + '</span></div>').join('');
@@ -726,16 +1092,19 @@ function renderLineStops(d) {
 /* ---------- tela da parada ---------- */
 function openStop(s) {
   hideResults();
+  setActiveTab('nearby');
   const fav = { t: 'stop', cp: s.cp, nome: s.nome, end: s.end, lat: s.lat, lon: s.lon };
-  mode = { type: 'stop', cp: s.cp };
+  mode = { type: 'stop', cp: s.cp, stopObj: s };
   clearMap();
   L.marker([s.lat, s.lon], { icon: L.divIcon({ className: '', html: '<div class="stop"></div>', iconSize: [0, 0] }) }).addTo(stopLayer);
   map.setView([s.lat, s.lon], 17, { animate: false });
-  map.panBy([0, Math.round(innerHeight * 0.2)], { animate: false });
+  map.panBy([0, Math.round(innerHeight * 0.22)], { animate: false });
   sheet.innerHTML = '<div class="head">' + BACK + '<div class="grow"><div class="title">' + esc(s.nome) + '</div><div class="sub">' + esc(s.end) +
-    '</div></div>' + starBtn(fav) + '</div><div id="prev"><div class="msg">Carregando previsões…</div></div>';
+    '</div></div>' + starBtn(fav) + '</div><div class="field"><button class="btn-sub" id="quickStopAlert">Alertar chegada aqui (5 min)</button><button class="btn-sub" id="quickAlight">Alertar desembarque aqui</button></div><div id="prev"><div class="msg">Carregando previsões…</div></div>';
   $('#back').onclick = backToNearby;
   bindStar(fav);
+  $('#quickStopAlert').onclick = () => createAlert({ kind: 'arrival', title: 'Chegada em ' + s.nome, cp: s.cp, threshold_min: 5 });
+  $('#quickAlight').onclick = () => createAlert({ kind: 'alight', title: 'Descer em ' + s.nome, target_lat: s.lat, target_lon: s.lon, radius_m: 300 });
   refresh(); startLoop();
 }
 
@@ -747,6 +1116,237 @@ function renderPrevision(linhas) {
     '<div class="pv"><span class="led-tag">' + esc(l.linha) + '</span><span class="d">' + esc(l.destino) + '</span>' +
     '<span class="times">' + (l.previsoes.length ? l.previsoes.map(t => '<span class="time">' + esc(t) + '</span>').join('') : '<span class="d">sem previsão</span>') + '</span></div>'
   ).join('');
+}
+
+/* ---------- planejador A -> B ---------- */
+function openPlanner() {
+  hideResults();
+  setActiveTab('planner');
+  mode = { type: 'planner' };
+  clearMap();
+  let origPt = me ? { label: 'Minha localização atual', lat: me[0], lon: me[1] } : null;
+  let destPt = null;
+
+  sheet.innerHTML = `
+    <div class="head">${BACK}<div class="grow"><div class="title">Planejador de Rota</div><div class="sub">Origem e destino em São Paulo</div></div></div>
+    <div class="field">
+      <input id="pOrig" placeholder="Origem (ex: Av. Paulista, 1578)" value="${origPt ? esc(origPt.label) : ''}">
+      <button class="btn-sub" id="pUseMe">GPS</button>
+    </div>
+    <div id="pOrigList"></div>
+    <div class="field">
+      <input id="pDest" placeholder="Destino (ex: Pinheiros, Largo da Batata)">
+    </div>
+    <div id="pDestList"></div>
+    <div class="field"><button class="btn-amber" id="pCalc" style="width:100%">Calcular trajeto</button></div>
+    <div id="pOpts"></div>
+  `;
+  $('#back').onclick = backToNearby;
+
+  function bindGeo(inputId, listId, setter) {
+    let t = null;
+    $(inputId).addEventListener('input', () => {
+      clearTimeout(t);
+      const val = $(inputId).value.trim();
+      if (val.length < 3) { $(listId).innerHTML = ''; return; }
+      t = setTimeout(async () => {
+        try {
+          const items = await api('/api/geocode?q=' + encodeURIComponent(val));
+          $(listId).innerHTML = '<div class="geo-list">' + items.map((it, idx) =>
+            '<div class="geo-item" data-g="' + idx + '">' + esc(it.label) + '</div>').join('') + '</div>';
+          $(listId).querySelectorAll('[data-g]').forEach(el => {
+            el.onclick = () => {
+              const chosen = items[+el.dataset.g];
+              setter(chosen);
+              $(inputId).value = chosen.label;
+              $(listId).innerHTML = '';
+            };
+          });
+        } catch (e) {}
+      }, 300);
+    });
+  }
+
+  bindGeo('#pOrig', '#pOrigList', pt => origPt = pt);
+  bindGeo('#pDest', '#pDestList', pt => destPt = pt);
+
+  $('#pUseMe').onclick = () => {
+    if (!me) { locate(); return; }
+    origPt = { label: 'Minha localização atual', lat: me[0], lon: me[1] };
+    $('#pOrig').value = origPt.label;
+    $('#pOrigList').innerHTML = '';
+  };
+
+  $('#pCalc').onclick = async () => {
+    const box = $('#pOpts');
+    if (!origPt && $('#pOrig').value.trim().length >= 3) {
+      const g = await api('/api/geocode?q=' + encodeURIComponent($('#pOrig').value.trim()));
+      if (g[0]) origPt = g[0];
+    }
+    if (!destPt && $('#pDest').value.trim().length >= 3) {
+      const g = await api('/api/geocode?q=' + encodeURIComponent($('#pDest').value.trim()));
+      if (g[0]) destPt = g[0];
+    }
+    if (!origPt || !destPt) {
+      box.innerHTML = '<div class="msg">Selecione ou digite origem e destino válidos.</div>';
+      return;
+    }
+    box.innerHTML = '<div class="msg">Calculando rotas…</div>';
+    try {
+      const data = await api(`/api/planejar?olat=${origPt.lat}&olon=${origPt.lon}&dlat=${destPt.lat}&dlon=${destPt.lon}`);
+      const opts = data.options || [];
+      if (!opts.length) { box.innerHTML = '<div class="msg">Nenhuma rota direta encontrada para esses pontos.</div>'; return; }
+      box.innerHTML = opts.map((o, idx) => `
+        <div class="opt-card" data-o="${idx}">
+          <div class="opt-top"><span>${esc(o.titulo)}</span><span class="opt-badge">${esc(o.duracao_min)} min</span></div>
+          <div class="sub">${esc(o.resumo)}</div>
+        </div>
+      `).join('');
+      const drawOpt = o => {
+        routeLayer.clearLayers();
+        const allPts = [];
+        (o.legs || []).forEach(leg => {
+          const isWalk = leg.mode === 'walk';
+          const poly = L.polyline(leg.path || [], {
+            color: isWalk ? '#4da3ff' : '#ffb000',
+            weight: isWalk ? 3 : 5,
+            opacity: 0.9,
+            dashArray: isWalk ? '6 6' : null,
+          }).addTo(routeLayer);
+          allPts.push(...(leg.path || []));
+        });
+        fitTo(allPts);
+      };
+      drawOpt(opts[0]);
+      box.querySelectorAll('[data-o]').forEach(el => {
+        el.onclick = () => drawOpt(opts[+el.dataset.o]);
+      });
+    } catch (e) {
+      box.innerHTML = errHtml(e.message);
+    }
+  };
+}
+
+/* ---------- alertas ---------- */
+async function requestNotifyPerm() {
+  if ('Notification' in window && Notification.permission === 'default') {
+    try { await Notification.requestPermission(); } catch (e) {}
+  }
+}
+
+function fireLocalNotice(title, body) {
+  if (navigator.vibrate) navigator.vibrate([250, 120, 250]);
+  if ('Notification' in window && Notification.permission === 'granted') {
+    try { new Notification(title, { body }); } catch (e) {}
+  }
+}
+
+async function createAlert(payload) {
+  await requestNotifyPerm();
+  try {
+    await api('/api/alertas', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (payload.kind === 'alight' && payload.target_lat != null && payload.target_lon != null) {
+      startAlightWatcher();
+    }
+    openAlerts();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+function startAlightWatcher() {
+  if (!navigator.geolocation || watchId != null) return;
+  watchId = navigator.geolocation.watchPosition(pos => {
+    const lat = pos.coords.latitude, lon = pos.coords.longitude;
+    me = [lat, lon];
+    alertsCache.forEach(al => {
+      if (al.kind === 'alight' && !al.triggered && al.target_lat != null && al.target_lon != null) {
+        const dy = (al.target_lat - lat) * 111320;
+        const dx = (al.target_lon - lon) * 111320 * Math.cos(lat * Math.PI / 180);
+        const d = Math.hypot(dx, dy);
+        if (d <= (al.radius_m || 300) && !notifiedIds.has(al.id)) {
+          notifiedIds.add(al.id);
+          al.triggered = true;
+          al.reason = `Você está a ${Math.round(d)} m do ponto de desembarque.`;
+          fireLocalNotice('Hora de descer — BusSP', al.title);
+          if (mode.type === 'alerts') renderAlertsList();
+        }
+      }
+    });
+  }, () => {}, { enableHighAccuracy: true, maximumAge: 5000 });
+}
+
+function renderAlertsList() {
+  const box = $('#alertsList');
+  if (!box) return;
+  if (!alertsCache.length) {
+    box.innerHTML = '<div class="msg">Nenhum alerta ativo. Crie um alerta de chegada ou desembarque.</div>';
+    return;
+  }
+  box.innerHTML = alertsCache.map(al => `
+    <div class="alert-card ${al.triggered ? 'fired' : ''}">
+      <div>
+        <b>${esc(al.title)}</b>
+        <div class="sub">${esc(al.triggered ? (al.reason || 'Disparado!') : (al.kind === 'arrival' ? `Avisar com até ${al.threshold_min} min` : `Desembarque em até ${al.radius_m || 300} m`))}</div>
+      </div>
+      <button class="alert-del" data-del="${esc(al.id)}">Remover</button>
+    </div>
+  `).join('');
+  box.querySelectorAll('[data-del]').forEach(btn => {
+    btn.onclick = async () => {
+      await api('/api/alertas/' + encodeURIComponent(btn.dataset.del), { method: 'DELETE' });
+      openAlerts();
+    };
+  });
+}
+
+async function openAlerts() {
+  hideResults();
+  setActiveTab('alerts');
+  mode = { type: 'alerts' };
+  sheet.innerHTML = `
+    <div class="head">${BACK}<div class="grow"><div class="title">Alertas de Viagem</div><div class="sub">Chegada no ponto e desembarque</div></div></div>
+    <div class="field">
+      <input id="alTitle" placeholder="Ex: Linha 8000-10 na Paulista">
+      <input id="alMin" type="number" min="1" max="30" value="5" style="max-width:74px" title="Minutos">
+      <button class="btn-amber" id="alAdd">+ Criar</button>
+    </div>
+    <div id="alertsList"><div class="msg">Carregando alertas…</div></div>
+  `;
+  $('#back').onclick = backToNearby;
+
+  $('#alAdd').onclick = () => {
+    const title = $('#alTitle').value.trim() || 'Alerta de ônibus';
+    const mins = Math.max(1, Math.min(30, parseInt($('#alMin').value || '5', 10)));
+    const cp = nearStops[0]?.cp || 100;
+    createAlert({ kind: 'arrival', title, cp, threshold_min: mins });
+  };
+
+  try {
+    const res = await api('/api/alertas');
+    alertsCache = res.alerts || [];
+    renderAlertsList();
+  } catch (e) {
+    $('#alertsList').innerHTML = errHtml(e.message);
+  }
+}
+
+async function pollAlerts() {
+  try {
+    const res = await api('/api/alertas/verificar');
+    alertsCache = res.alerts || [];
+    (res.triggered || []).forEach(al => {
+      if (!notifiedIds.has(al.id)) {
+        notifiedIds.add(al.id);
+        fireLocalNotice('BusSP — Alerta', al.reason || al.title);
+      }
+    });
+    if (mode.type === 'alerts') renderAlertsList();
+  } catch (e) {}
 }
 
 /* ---------- atualização ---------- */
@@ -763,12 +1363,15 @@ async function refresh(fit) {
       const d = await api('/api/linha/' + m.cl + '/detalhe?label=' + encodeURIComponent(m.label));
       if (mode !== m) return;
       m.loaded = true; m.fail = 0;
-      drawBuses(d.buses); drawRoute(d.stops);
-      if (fit) fitTo(d.buses.map(b => [b.lat, b.lon]).concat(d.stops.map(s => [s.lat, s.lon])));
+      drawBuses(d.buses); drawRoute(d.stops, d.route);
+      if (fit) {
+        const pts = (d.route && d.route.length) ? d.route : d.stops.map(s => [s.lat, s.lon]);
+        fitTo(d.buses.map(b => [b.lat, b.lon]).concat(pts));
+      }
       const el = $('#linfo');
       if (el) el.textContent = d.buses.length ? d.buses.length + ' ônibus circulando agora' : 'Nenhum ônibus circulando agora';
       renderLineStops(d);
-    } else {
+    } else if (m.type === 'stop') {
       const d = await api('/api/parada/' + m.cp + '/previsao');
       if (mode !== m) return;
       renderPrevision(d.linhas);
@@ -776,15 +1379,16 @@ async function refresh(fit) {
   } catch (e) {
     if (mode !== m) return;
     if (m.type === 'nearby') {
-      if (lastNearby && ++nearFail < 3) return;      // falha passageira: mantém o que já estava na tela
+      if (lastNearby && ++nearFail < 3) return;
       sheet.innerHTML = errHtml(e.message);
     } else if (m.type === 'line') {
       if (m.loaded && ++m.fail < 3) return;
       const el = $('#linfo'); if (el) el.textContent = e.message;
-    } else {
+    } else if (m.type === 'stop') {
       const el = $('#prev'); if (el && el.querySelector('.msg')) el.innerHTML = errHtml(e.message);
     }
   }
+  pollAlerts();
 }
 function startLoop() { clearInterval(timer); timer = setInterval(() => refresh(false), 15000); }
 
@@ -826,7 +1430,7 @@ q.addEventListener('input', () => {
 });
 clearBtn.onclick = () => { q.value = ''; clearBtn.style.display = 'none'; seq++; results.style.display = 'none'; q.focus(); };
 
-/* ---------- localização ---------- */
+/* ---------- localização & abas ---------- */
 function locate() {
   if (!navigator.geolocation) return;
   navigator.geolocation.getCurrentPosition(pos => {
@@ -841,6 +1445,9 @@ function locate() {
   }, () => {}, { enableHighAccuracy: true, timeout: 10000 });
 }
 $('#loc').onclick = () => { if (mode.type !== 'nearby') backToNearby(); locate(); };
+$('#tabNearby').onclick = backToNearby;
+$('#tabPlan').onclick = openPlanner;
+$('#tabAlerts').onclick = openAlerts;
 
 api('/api/status').then(s => { if (s.demo) $('#demo').style.display = 'block'; }).catch(() => {});
 refresh(); startLoop(); locate();
