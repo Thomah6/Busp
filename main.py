@@ -1,54 +1,58 @@
+
 """
-BusSP - ônibus de São Paulo em tempo real (MVP evoluído).
+BusSP - ônibus de São Paulo em tempo real (MVP).
 
-Um único arquivo: API (FastAPI) + tracado real nas ruas + planejador + alertas + PWA embutido.
+Um único arquivo: API (FastAPI) + site/PWA embutido.
 
-Variáveis de ambiente (no Render > Environment):
+Variáveis de ambiente (Render > Environment):
   APILIB_TOKEN   token do portal oficial APILIB da Prefeitura (recomendado)
   SPTRANS_TOKEN  token do portal antigo da SPTrans (opcional)
-Sem nenhum dos dois, o app roda em modo DEMO (dados fictícios).
+  ORS_API_KEY    chave gratuita do OpenRouteService (opcional: caminhadas pelas ruas)
+  OSRM_BASE      servidor OSRM para traçar as ruas das linhas
+                 (padrão: servidor público de demonstração; o ideal é hospedar o seu)
+Sem token da SPTrans, o app roda em modo DEMO (dados fictícios).
+Para ver por que a SPTrans recusa o acesso, abra /api/debug.
 """
 import asyncio
 import math
 import os
 import random
 import time
-import uuid
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel
 
 APILIB_TOKEN = os.getenv("APILIB_TOKEN", "").strip()
 LEGACY_TOKEN = os.getenv("SPTRANS_TOKEN", "").strip()
+ORS_KEY = os.getenv("ORS_API_KEY", "").strip()
+OSRM = os.getenv("OSRM_BASE", "https://router.project-osrm.org").rstrip("/")
 DEMO = not (APILIB_TOKEN or LEGACY_TOKEN)
 
 GATEWAY_BASE = "https://gateway.apilib.prefeitura.sp.gov.br/sptrans/olhovivo/v2.1"
 LEGACY_BASE = "https://api.olhovivo.sptrans.com.br/v2.1"
-OSRM_BASE = "https://router.project-osrm.org/route/v1/driving"
-NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 
 TZ = ZoneInfo("America/Sao_Paulo")
 SP_CENTER = (-23.5505, -46.6333)
+UA = {"User-Agent": "BusSP/1.0 (MVP pessoal)"}
+
+WALK_M_MIN = 70   # caminhada ~4,2 km/h
+BUS_M_MIN = 250   # ônibus ~15 km/h (média com paradas)
+WAIT_MIN = 5      # espera média quando não há previsão
 
 app = FastAPI(title="BusSP")
-client = httpx.AsyncClient(
-    timeout=httpx.Timeout(20, connect=10),
-    follow_redirects=True,
-    headers={"User-Agent": "BusSP-PWA/1.0 (contato@bussp.app)"},
-)
+client = httpx.AsyncClient(timeout=httpx.Timeout(20, connect=10), follow_redirects=True)
 _cache: dict = {}
+_shape_cache: dict = {}
+_geo_cache: dict = {}
 _state = {"strategy": None, "legacy_logged": False}
-_alerts: dict[str, dict] = {}
-
 ORDER = ["apilib", "legacy"] if APILIB_TOKEN else ["legacy", "apilib"]
 
 
 # ----------------------------------------------------------------------------
-# Acesso à API Olho Vivo
+# Acesso à API Olho Vivo (dois caminhos possíveis, detecta o que funciona)
 # ----------------------------------------------------------------------------
 class UpstreamError(Exception):
     def __init__(self, msg: str, transient: bool = False):
@@ -61,8 +65,7 @@ async def _get(strategy: str, path: str, params: dict | None):
         if strategy == "apilib":
             token = APILIB_TOKEN or LEGACY_TOKEN
             r = await client.get(
-                f"{GATEWAY_BASE}{path}",
-                params=params,
+                f"{GATEWAY_BASE}{path}", params=params,
                 headers={"Authorization": f"Bearer {token}"},
             )
         else:
@@ -72,8 +75,7 @@ async def _get(strategy: str, path: str, params: dict | None):
                     lr = await client.post(f"{LEGACY_BASE}/Login/Autenticar", params={"token": token})
                     if lr.status_code != 200 or lr.text.strip().lower() != "true":
                         raise UpstreamError(
-                            f"login recusado (HTTP {lr.status_code}, resposta: {lr.text.strip()[:40] or 'vazia'})"
-                        )
+                            f"login recusado (HTTP {lr.status_code}, resposta: {lr.text.strip()[:40] or 'vazia'})")
                     _state["legacy_logged"] = True
                 r = await client.get(f"{LEGACY_BASE}{path}", params=params)
                 if r.status_code == 401 and attempt == 0:
@@ -96,8 +98,9 @@ async def _get(strategy: str, path: str, params: dict | None):
 
 
 async def sptrans(path: str, params: dict | None = None, ttl: int = 0):
+    """Chamada com cache curto, nova tentativa em falha passageira e dado antigo como reserva."""
     params = params or {}
-    key = ("sptrans", path, tuple(sorted(params.items())))
+    key = (path, tuple(sorted(params.items())))
     now = time.time()
     hit = _cache.get(key)
     if ttl and hit and now - hit[0] < ttl:
@@ -130,12 +133,33 @@ async def sptrans(path: str, params: dict | None = None, ttl: int = 0):
 
 
 def dist_m(lat1, lon1, lat2, lon2) -> float:
+    """Distância aproximada em metros."""
     dy = (lat2 - lat1) * 111_320
     dx = (lon2 - lon1) * 111_320 * math.cos(math.radians(lat1))
     return math.hypot(dx, dy)
 
 
+def agora_hhmm() -> str:
+    return datetime.now(TZ).strftime("%H:%M")
+
+
+def mins_ate(hhmm: str, ref: str | None = None):
+    """Minutos entre 'ref' (padrão: agora em SP) e um horário HH:MM. None se inválido."""
+    try:
+        h, m = map(int, hhmm.split(":"))
+    except (ValueError, AttributeError):
+        return None
+    if ref is None:
+        ref = agora_hhmm()
+    h2, m2 = map(int, ref.split(":"))
+    d = (h * 60 + m) - (h2 * 60 + m2)
+    if d < -720:
+        d += 1440
+    return d
+
+
 async def stops_of_line(cl: int):
+    """Paradas de uma linha, na ordem do trajeto (guardadas por 6 horas)."""
     data = await sptrans("/Parada/BuscarParadasPorLinha", {"codigoLinha": cl}, ttl=21600)
     return [
         {"cp": s["cp"], "nome": s.get("np", ""), "end": s.get("ed", ""), "lat": s["py"], "lon": s["px"]}
@@ -144,52 +168,53 @@ async def stops_of_line(cl: int):
 
 
 # ----------------------------------------------------------------------------
-# Traçado real nas ruas e avenidas (OSRM + cache)
+# Ruas reais das linhas (OSRM) - cada tronco entre paradas consecutivas
 # ----------------------------------------------------------------------------
-async def road_geometry(points: list[tuple[float, float]]) -> list[list[float]]:
-    """
-    Recebe pontos [(lat, lon), ...] e devolve [[lat, lon], ...] seguindo as vias.
-    Em caso de falha externa ou poucos pontos, retorna os pontos originais.
-    """
-    fallback = [[lat, lon] for lat, lon in points]
-    if len(points) < 2:
-        return fallback
-
-    # Amostra até 45 pontos intermediários para respeitar limites de URL do OSRM público
-    if len(points) > 45:
-        step = (len(points) - 1) / 44
-        sampled = [points[round(i * step)] for i in range(45)]
-        sampled[-1] = points[-1]
-    else:
-        sampled = points
-
-    cache_key = ("osrm", tuple((round(a, 5), round(b, 5)) for a, b in sampled))
-    now = time.time()
-    hit = _cache.get(cache_key)
-    if hit and now - hit[0] < 86400:
+async def line_shape(cl: int):
+    """Devolve {'segs': [trecho entre parada k e k+1 pelas ruas], 'stops': [...]}. Cache de 24 h."""
+    hit = _shape_cache.get(cl)
+    if hit and time.time() - hit[0] < 86400:
         return hit[1]
-
-    coords = ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in sampled)
-    try:
-        r = await client.get(
-            f"{OSRM_BASE}/{coords}",
-            params={"overview": "full", "geometries": "geojson"},
-            timeout=httpx.Timeout(8, connect=5),
-        )
-        if r.status_code == 200:
-            payload = r.json()
-            routes = payload.get("routes") or []
-            if routes:
-                raw_coords = routes[0]["geometry"]["coordinates"]  # [lon, lat]
-                snapped = [[pt[1], pt[0]] for pt in raw_coords]
-                if len(_cache) > 800:
-                    _cache.clear()
-                _cache[cache_key] = (now, snapped)
-                return snapped
-    except Exception:
-        pass
-
-    return fallback
+    stops = await stops_of_line(cl)
+    n = len(stops)
+    segs = [None] * max(0, n - 1)
+    i = 0
+    while i < n - 1:
+        j = min(i + 40, n - 1)  # blocos de até 41 paradas, com uma parada em comum entre blocos
+        legs = None
+        try:
+            coords = ";".join(f"{s['lon']},{s['lat']}" for s in stops[i:j + 1])
+            r = await client.get(
+                f"{OSRM}/route/v1/driving/{coords}",
+                params={"overview": "full", "steps": "true", "geometries": "geojson"},
+                headers=UA, timeout=25,
+            )
+            data = r.json()
+            if data.get("code") == "Ok" and data.get("routes"):
+                legs = data["routes"][0].get("legs", [])
+        except Exception:
+            legs = None
+        for k in range(j - i):
+            a, b = i + k, i + k + 1
+            pts = None
+            if legs and k < len(legs):
+                pts = []
+                for st in legs[k].get("steps", []):
+                    for lon_, lat_ in st.get("geometry", {}).get("coordinates", []):
+                        p = [round(lat_, 6), round(lon_, 6)]
+                        if not pts or pts[-1] != p:
+                            pts.append(p)
+                reta = dist_m(stops[a]["lat"], stops[a]["lon"], stops[b]["lat"], stops[b]["lon"])
+                # rota absurdamente longa = erro de encaixe na rua: usa a reta
+                if legs[k].get("distance", 0) > reta * 3 + 300:
+                    pts = None
+            if not pts or len(pts) < 2:
+                pts = [[stops[a]["lat"], stops[a]["lon"]], [stops[b]["lat"], stops[b]["lon"]]]
+            segs[a] = pts
+        i = j
+    out = {"segs": segs, "stops": stops}
+    _shape_cache[cl] = (time.time(), out)
+    return out
 
 
 # ----------------------------------------------------------------------------
@@ -203,10 +228,14 @@ DEMO_LINES = [
     {"cl": 5, "letreiro": "N631-11", "sl": 1, "tp": "TERM. PQ. D. PEDRO II", "ts": "VILA NOVA CACHOEIRINHA"},
 ]
 DEMO_STOPS = [
-    {"cp": 100, "nome": "Av. Paulista, 1000", "end": "Av. Paulista, Bela Vista", "lat": -23.5645, "lon": -46.6520},
+    {"cp": 100, "nome": "Av. Paulista, 1000", "end": "Av. Paulista", "lat": -23.5645, "lon": -46.6520},
     {"cp": 101, "nome": "Metrô Brigadeiro", "end": "Av. Brigadeiro Luís Antônio", "lat": -23.5707, "lon": -46.6455},
-    {"cp": 102, "nome": "Term. Pq. D. Pedro II", "end": "Pq. Dom Pedro II, Centro", "lat": -23.5453, "lon": -46.6285},
-    {"cp": 103, "nome": "Largo da Batata", "end": "Av. Faria Lima, Pinheiros", "lat": -23.5671, "lon": -46.6942},
+    {"cp": 102, "nome": "Term. Pq. D. Pedro II", "end": "Pq. D. Pedro II", "lat": -23.5453, "lon": -46.6285},
+]
+DEMO_PLACES = [
+    {"nome": "Av. Paulista, São Paulo", "lat": -23.5614, "lon": -46.6559},
+    {"nome": "Praça da Sé, São Paulo", "lat": -23.5505, "lon": -46.6333},
+    {"nome": "Parque Ibirapuera, São Paulo", "lat": -23.5874, "lon": -46.6576},
 ]
 
 
@@ -233,8 +262,9 @@ def demo_prevision(cp: int):
     now = datetime.now(TZ)
     linhas = []
     for i, line in enumerate(DEMO_LINES[:4]):
-        mins = sorted(random.Random(cp * 31 + i).sample(range(2, 22), 2))
+        mins = sorted(random.Random(cp * 31 + i).sample(range(2, 25), 2))
         linhas.append({
+            "cl": line["cl"],
             "linha": line["letreiro"],
             "destino": line["ts"],
             "previsoes": [(now + timedelta(minutes=m)).strftime("%H:%M") for m in mins],
@@ -242,54 +272,299 @@ def demo_prevision(cp: int):
     return linhas
 
 
-async def demo_line_detail(label: str):
+def demo_line_detail(label: str):
     now = datetime.now(TZ)
     t = time.time()
     stops = []
-    for i in range(8):
+    for i in range(10):
         stops.append({
-            "cp": 200 + i,
-            "nome": f"Parada Paulista {i + 1}",
-            "end": "Av. Paulista, São Paulo",
-            "lat": -23.5700 + i * 0.0024,
-            "lon": -46.6560 + i * 0.0018,
+            "cp": 200 + i, "nome": f"Parada demo {i + 1}", "end": "Av. Paulista",
+            "lat": SP_CENTER[0] - 0.014 + i * 0.003,
+            "lon": SP_CENTER[1] - 0.025 + i * 0.005 + math.sin(i) * 0.002,
             "eta": [],
         })
-    for i in (1, 3, 6):
-        stops[i]["eta"] = [
-            (now + timedelta(minutes=3 + i * 2)).strftime("%H:%M"),
-            (now + timedelta(minutes=12 + i * 2)).strftime("%H:%M"),
-        ]
-    route = await road_geometry([(s["lat"], s["lon"]) for s in stops])
+    for i in (2, 4, 7):
+        stops[i]["eta"] = [(now + timedelta(minutes=3 + i * 2)).strftime("%H:%M"),
+                           (now + timedelta(minutes=13 + i * 2)).strftime("%H:%M")]
     buses = []
-    for k, j in enumerate((1, 4, 6)):
+    for k, j in enumerate((1, 4, 7)):
         buses.append({
-            "l": label or "8000-10",
-            "p": 10000 + k,
-            "acess": bool(k % 2),
-            "lat": stops[j]["lat"] + math.sin(t / 40 + k) * 0.0004,
-            "lon": stops[j]["lon"] + math.cos(t / 40 + k) * 0.0004,
+            "l": label, "p": 10000 + k, "acess": bool(k % 2),
+            "lat": stops[j]["lat"] + math.sin(t / 40 + k) * 0.0008,
+            "lon": stops[j]["lon"] + math.cos(t / 40 + k) * 0.0008,
         })
-    return {"demo": True, "buses": buses, "stops": stops, "route": route}
+    return {"demo": True, "buses": buses, "stops": stops}
 
 
 # ----------------------------------------------------------------------------
-# API Base + Tracado Real
+# Planejador: monta trajetos (direto e com uma baldeação)
+# ----------------------------------------------------------------------------
+def lines_near(lines, lat, lon, r):
+    """Linhas com algum ônibus circulando a até r metros do ponto: {cl: (dist, linha)}."""
+    out = {}
+    for ln in lines:
+        cl = ln.get("cl")
+        if cl is None:
+            continue
+        best = None
+        for v in ln.get("vs", []):
+            d = dist_m(lat, lon, v["py"], v["px"])
+            if best is None or d < best:
+                best = d
+        if best is not None and best <= r:
+            out[cl] = (best, ln)
+    return out
+
+
+def _brief(s):
+    return {"cp": s["cp"], "nome": s.get("nome", ""), "lat": s["lat"], "lon": s["lon"]}
+
+
+def _walk_min(m):
+    return max(1, round(m * 1.2 / WALK_M_MIN))
+
+
+def _ride_min(st, i, j):
+    path = sum(dist_m(st[k]["lat"], st[k]["lon"], st[k + 1]["lat"], st[k + 1]["lon"]) for k in range(i, j))
+    return max(1, round(path * 1.25 / BUS_M_MIN + (j - i) * 0.3))
+
+
+def _cell(lat, lon):
+    return (math.floor(lat / 0.003), math.floor(lon / 0.003))
+
+
+def _bus_trecho(cl, inf, st, i, j, ride):
+    return {"tipo": "onibus", "cl": cl, "letreiro": inf["letreiro"], "sl": inf["sl"], "destino": inf["destino"],
+            "embarque": _brief(st[i]), "desembarque": _brief(st[j]), "paradas": j - i, "min": ride,
+            "espera": None, "proximo": None, "geom": None, "_i": i, "_j": j}
+
+
+def _walk_trecho(a, b, d):
+    return {"tipo": "pe", "de": list(a), "ate": list(b), "m": round(d), "min": _walk_min(d)}
+
+
+def _finish(o):
+    tempo = walk = nb = 0
+    for t in o["trechos"]:
+        if t["tipo"] == "pe":
+            walk += t["m"]
+            tempo += t["min"]
+        else:
+            nb += 1
+            tempo += t["min"] + (WAIT_MIN if t.get("espera") is None else t["espera"])
+    o["tempo"] = round(tempo)
+    o["caminhada"] = round(walk)
+    o["trocas"] = max(0, nb - 1)
+    return o
+
+
+def _geom(t, sh):
+    """Trecho da linha pelas ruas, entre o embarque e o desembarque."""
+    i, j = t["_i"], t["_j"]
+    if sh and len(sh["segs"]) >= j:
+        pts = []
+        for seg in sh["segs"][i:j]:
+            for p in seg:
+                if not pts or pts[-1] != p:
+                    pts.append(p)
+        if len(pts) >= 2:
+            return pts
+    return [[t["embarque"]["lat"], t["embarque"]["lon"]], [t["desembarque"]["lat"], t["desembarque"]["lon"]]]
+
+
+async def planejar(olat, olon, dlat, dlon):
+    pos = await sptrans("/Posicao", ttl=10)
+    lines = pos.get("l", [])
+    no = lines_near(lines, olat, olon, 900)
+    nd = lines_near(lines, dlat, dlon, 900)
+    cls = list(dict.fromkeys(
+        [c for c, _ in sorted(no.items(), key=lambda kv: kv[1][0])[:14]]
+        + [c for c, _ in sorted(nd.items(), key=lambda kv: kv[1][0])[:14]]))
+    if not cls:
+        return {"demo": False, "opcoes": [],
+                "motivo": "Nenhum ônibus circula perto da origem ou do destino agora."}
+
+    res = await asyncio.gather(*[stops_of_line(c) for c in cls], return_exceptions=True)
+    stops = {c: r for c, r in zip(cls, res) if isinstance(r, list) and len(r) > 1}
+    if not stops:
+        return {"demo": False, "opcoes": [], "motivo": "Não consegui carregar as paradas das linhas agora."}
+
+    info = {}
+    for c in stops:
+        ln = (no.get(c) or nd.get(c))[1]
+        info[c] = {"letreiro": ln.get("c", ""), "sl": ln.get("sl"), "destino": ln.get("lt0", "")}
+
+    # paradas perto da origem (embarque) e do destino (desembarque)
+    boards, alights = {}, {}
+    for c, st in stops.items():
+        boards[c], alights[c] = {}, {}
+        for k, s in enumerate(st):
+            d1 = dist_m(olat, olon, s["lat"], s["lon"])
+            if d1 <= 450:
+                boards[c][k] = d1
+            d2 = dist_m(dlat, dlon, s["lat"], s["lon"])
+            if d2 <= 500:
+                alights[c][k] = d2
+
+    cands = []
+
+    # 1) trajetos diretos
+    for c, st in stops.items():
+        best = None
+        for i, di in boards[c].items():
+            for j, dj in alights[c].items():
+                if j <= i:
+                    continue
+                ride = _ride_min(st, i, j)
+                cost = _walk_min(di) + ride + _walk_min(dj) + WAIT_MIN
+                if best is None or cost < best[0]:
+                    best = (cost, i, j, di, dj, ride)
+        if best:
+            cost, i, j, di, dj, ride = best
+            cands.append({"cost": cost, "trechos": [
+                _walk_trecho((olat, olon), (st[i]["lat"], st[i]["lon"]), di),
+                _bus_trecho(c, info[c], st, i, j, ride),
+                _walk_trecho((st[j]["lat"], st[j]["lon"]), (dlat, dlon), dj)]})
+
+    # 2) uma baldeação: linha A (embarque) -> caminhada curta -> linha B (desembarque)
+    grids = {}
+    for b, st in stops.items():
+        g = {}
+        for m, s in enumerate(st):
+            g.setdefault(_cell(s["lat"], s["lon"]), []).append(m)
+        grids[b] = g
+    pares = {}
+    for a, sa in stops.items():
+        if not boards[a]:
+            continue
+        i0 = min(boards[a], key=boards[a].get)  # embarque mais perto de você
+        di = boards[a][i0]
+        for k in range(i0 + 1, min(len(sa), i0 + 30)):
+            sk = sa[k]
+            ck = _cell(sk["lat"], sk["lon"])
+            ra = _ride_min(sa, i0, k)
+            for b, sb in stops.items():
+                if b == a or not alights[b]:
+                    continue
+                gb = grids[b]
+                for ci in (-1, 0, 1):
+                    for cj in (-1, 0, 1):
+                        for m in gb.get((ck[0] + ci, ck[1] + cj), ()):
+                            dt = dist_m(sk["lat"], sk["lon"], sb[m]["lat"], sb[m]["lon"])
+                            if dt > 250:
+                                continue
+                            for j, dj in alights[b].items():
+                                if j <= m:
+                                    continue
+                                rb = _ride_min(sb, m, j)
+                                cost = (_walk_min(di) + ra + _walk_min(dt) + rb + _walk_min(dj)
+                                        + 2 * WAIT_MIN)
+                                key = (a, b)
+                                if key not in pares or cost < pares[key][0]:
+                                    pares[key] = (cost, i0, k, m, j, di, dt, dj, ra, rb)
+    for (a, b), (cost, i, k, m, j, di, dt, dj, ra, rb) in sorted(
+            pares.items(), key=lambda kv: kv[1][0])[:8]:
+        sa, sb = stops[a], stops[b]
+        cands.append({"cost": cost, "trechos": [
+            _walk_trecho((olat, olon), (sa[i]["lat"], sa[i]["lon"]), di),
+            _bus_trecho(a, info[a], sa, i, k, ra),
+            _walk_trecho((sa[k]["lat"], sa[k]["lon"]), (sb[m]["lat"], sb[m]["lon"]), dt),
+            _bus_trecho(b, info[b], sb, m, j, rb),
+            _walk_trecho((sb[j]["lat"], sb[j]["lon"]), (dlat, dlon), dj)]})
+
+    if not cands:
+        return {"demo": False, "opcoes": [],
+                "motivo": "Nenhum trajeto direto ou com uma baldeação encontrado perto desses pontos agora."}
+
+    cands.sort(key=lambda o: o["cost"])
+    top = cands[:6]
+
+    # ruas das linhas usadas e previsões reais nas paradas de embarque
+    usadas = list(dict.fromkeys(t["cl"] for o in top for t in o["trechos"] if t["tipo"] == "onibus"))
+    formas = await asyncio.gather(*[line_shape(c) for c in usadas], return_exceptions=True)
+    shapes = {c: f for c, f in zip(usadas, formas) if isinstance(f, dict)}
+
+    cps = list(dict.fromkeys(t["embarque"]["cp"] for o in top for t in o["trechos"] if t["tipo"] == "onibus"))
+    previs = await asyncio.gather(
+        *[sptrans("/Previsao/Parada", {"codigoParada": cp}, ttl=15) for cp in cps], return_exceptions=True)
+    agora = agora_hhmm()
+    esperas = {}
+    for cp, data in zip(cps, previs):
+        if not isinstance(data, dict):
+            continue
+        for l in (data.get("p") or {}).get("l", []):
+            hs = []
+            for v in l.get("vs", []):
+                hhmm = v.get("t")
+                mn = mins_ate(hhmm, agora) if hhmm else None
+                if mn is not None and mn >= -1:
+                    hs.append((max(0, mn), hhmm))
+            if hs:
+                esperas[(cp, l.get("cl"))] = sorted(hs)
+
+    for o in top:
+        for t in o["trechos"]:
+            if t["tipo"] != "onibus":
+                continue
+            t["geom"] = _geom(t, shapes.get(t["cl"]))
+            e = esperas.get((t["embarque"]["cp"], t["cl"]))
+            if e:
+                t["espera"], t["proximo"] = e[0]
+            t.pop("_i", None)
+            t.pop("_j", None)
+        o.pop("cost", None)
+        _finish(o)
+    top.sort(key=lambda o: o["tempo"])
+    return {"demo": False, "agora": agora, "opcoes": top}
+
+
+def demo_plan(olat, olon, dlat, dlon):
+    now = datetime.now(TZ)
+
+    def bus(linha, a, b, n, espera, nome_a, nome_b):
+        return {"tipo": "onibus", "cl": linha["cl"], "letreiro": linha["letreiro"], "sl": 1,
+                "destino": linha["ts"],
+                "embarque": {"cp": 900, "nome": nome_a, "lat": a[0], "lon": a[1]},
+                "desembarque": {"cp": 901, "nome": nome_b, "lat": b[0], "lon": b[1]},
+                "paradas": n, "min": max(1, round(n * 1.6)), "espera": espera,
+                "proximo": (now + timedelta(minutes=espera)).strftime("%H:%M"),
+                "geom": [list(a), list(b)]}
+
+    O, D = (olat, olon), (dlat, dlon)
+    A = (olat + 0.0009, olon + 0.0005)
+    B = (dlat - 0.0007, dlon + 0.0006)
+    T1 = ((olat + dlat) / 2 + 0.0012, (olon + dlon) / 2 - 0.0008)
+    T2 = (T1[0] + 0.0003, T1[1] + 0.0004)
+    direto = {"trechos": [
+        _walk_trecho(O, A, dist_m(*O, *A)),
+        bus(DEMO_LINES[0], A, B, 7, 4, "Ponto demo A", "Ponto demo B"),
+        _walk_trecho(B, D, dist_m(*B, *D))]}
+    baldeacao = {"trechos": [
+        _walk_trecho(O, A, dist_m(*O, *A)),
+        bus(DEMO_LINES[0], A, T1, 4, 3, "Ponto demo A", "Baldeação demo"),
+        _walk_trecho(T1, T2, dist_m(*T1, *T2)),
+        bus(DEMO_LINES[1], T2, B, 5, 8, "Baldeação demo", "Ponto demo B"),
+        _walk_trecho(B, D, dist_m(*B, *D))]}
+    return {"demo": True, "opcoes": [_finish(direto), _finish(baldeacao)]}
+
+
+# ----------------------------------------------------------------------------
+# API
 # ----------------------------------------------------------------------------
 @app.get("/api/status")
 async def status():
-    return {"demo": DEMO, "center": SP_CENTER}
+    return {"demo": DEMO, "center": SP_CENTER, "ors": bool(ORS_KEY), "osrm": OSRM}
 
 
 @app.get("/api/debug")
 async def debug():
+    """Mostra o que a SPTrans responde para cada forma de acesso (sem revelar o token)."""
     info = {
         "demo": DEMO,
         "apilib_token_definido": bool(APILIB_TOKEN),
         "sptrans_token_definido": bool(LEGACY_TOKEN),
         "tamanho_token": len(APILIB_TOKEN or LEGACY_TOKEN),
         "caminho_ativo": _state["strategy"],
-        "alertas_ativos": len(_alerts),
         "testes": {},
     }
     if DEMO:
@@ -306,6 +581,7 @@ async def debug():
 
 @app.get("/api/nearby")
 async def nearby(lat: float, lon: float, raio: int = Query(1000, ge=100, le=5000)):
+    """Ônibus num raio (metros) ao redor do ponto."""
     if DEMO:
         return {"demo": True, "buses": demo_buses(lat, lon)}
 
@@ -332,33 +608,20 @@ async def nearby(lat: float, lon: float, raio: int = Query(1000, ge=100, le=5000
 
 @app.get("/api/paradas/perto")
 async def paradas_perto(lat: float, lon: float, raio: int = Query(400, ge=100, le=1500)):
+    """Paradas num raio (metros). Descobre pelas linhas que passam por perto."""
     if DEMO:
         out = []
-        for i, (dy, dx) in enumerate([
-            (0.0012, 0.0008),
-            (-0.0018, 0.0015),
-            (0.0025, -0.001),
-            (-0.002, -0.0022),
-            (0.0032, 0.0028),
-        ]):
-            s = {
-                "cp": 300 + i,
-                "nome": f"Parada demo {i + 1}",
-                "end": "Rua de demonstração, São Paulo",
-                "lat": lat + dy,
-                "lon": lon + dx,
-            }
+        for i, (dy, dx) in enumerate([(0.0012, 0.0008), (-0.0018, 0.0015), (0.0025, -0.001),
+                                      (-0.002, -0.0022), (0.0032, 0.0028)]):
+            s = {"cp": 300 + i, "nome": f"Parada demo {i + 1}", "end": "Rua de demonstração",
+                 "lat": lat + dy, "lon": lon + dx}
             s["dist"] = round(dist_m(lat, lon, s["lat"], s["lon"]))
             out.append(s)
         return sorted(out, key=lambda s: s["dist"])
 
     pos = await sptrans("/Posicao", ttl=10)
-    cand = {}
-    for line in pos.get("l", []):
-        ds = [dist_m(lat, lon, v["py"], v["px"]) for v in line.get("vs", [])]
-        if ds and min(ds) <= 1000 and line.get("cl") is not None:
-            cand[line["cl"]] = min(ds)
-    cls = [cl for cl, _ in sorted(cand.items(), key=lambda kv: kv[1])[:8]]
+    near = lines_near(pos.get("l", []), lat, lon, 1000)
+    cls = [cl for cl, _ in sorted(near.items(), key=lambda kv: kv[1][0])[:8]]
     if not cls:
         return []
     results = await asyncio.gather(*[stops_of_line(cl) for cl in cls], return_exceptions=True)
@@ -377,7 +640,8 @@ async def paradas_perto(lat: float, lon: float, raio: int = Query(400, ge=100, l
 async def linhas(q: str = Query(..., min_length=2)):
     if DEMO:
         ql = q.lower()
-        return [l for l in DEMO_LINES if ql in l["letreiro"].lower() or ql in l["ts"].lower() or ql in l["tp"].lower()]
+        return [l for l in DEMO_LINES
+                if ql in l["letreiro"].lower() or ql in l["ts"].lower() or ql in l["tp"].lower()]
     data = await sptrans("/Linha/Buscar", {"termosBusca": q}, ttl=300)
     return [
         {
@@ -408,19 +672,17 @@ async def onibus_da_linha(cl: int, label: str = ""):
 
 @app.get("/api/linha/{cl}/detalhe")
 async def detalhe_da_linha(cl: int, label: str = ""):
+    """Tela da linha: ônibus em circulação, paradas em ordem e próximas chegadas."""
     if DEMO:
-        return await demo_line_detail(label)
-
+        return demo_line_detail(label)
     stops = await stops_of_line(cl)
-    buses_data, prev_data, route = await asyncio.gather(
+    buses_data, prev_data = await asyncio.gather(
         sptrans("/Posicao/Linha", {"codigoLinha": cl}, ttl=8),
         sptrans("/Previsao/Linha", {"codigoLinha": cl}, ttl=10),
-        road_geometry([(s["lat"], s["lon"]) for s in stops]),
         return_exceptions=True,
     )
     if isinstance(buses_data, Exception):
         raise buses_data
-
     eta = {}
     if isinstance(prev_data, dict):
         for p in prev_data.get("ps", []) or []:
@@ -429,7 +691,6 @@ async def detalhe_da_linha(cl: int, label: str = ""):
                 eta[p.get("cp")] = times[:3]
     for s in stops:
         s["eta"] = eta.get(s["cp"], [])
-
     return {
         "demo": False,
         "hr": buses_data.get("hr"),
@@ -438,8 +699,18 @@ async def detalhe_da_linha(cl: int, label: str = ""):
             for v in buses_data.get("vs", [])
         ],
         "stops": stops,
-        "route": route if isinstance(route, list) else [[s["lat"], s["lon"]] for s in stops],
     }
+
+
+@app.get("/api/linha/{cl}/trajeto")
+async def trajeto(cl: int, label: str = ""):
+    """Traçado da linha pelas ruas, em trechos entre paradas consecutivas."""
+    if DEMO:
+        st = demo_line_detail(label)["stops"]
+        return {"demo": True,
+                "segs": [[[a["lat"], a["lon"]], [b["lat"], b["lon"]]] for a, b in zip(st, st[1:])]}
+    sh = await line_shape(cl)
+    return {"demo": False, "segs": sh["segs"]}
 
 
 @app.get("/api/paradas")
@@ -457,269 +728,68 @@ async def paradas(q: str = Query(..., min_length=2)):
 @app.get("/api/parada/{cp}/previsao")
 async def previsao(cp: int):
     if DEMO:
-        return {"demo": True, "linhas": demo_prevision(cp)}
+        return {"demo": True, "agora": agora_hhmm(), "linhas": demo_prevision(cp)}
     data = await sptrans("/Previsao/Parada", {"codigoParada": cp}, ttl=15)
     p = data.get("p") or {}
-    linhas_out = []
+    out = []
     for l in p.get("l", []):
         horarios = [v.get("t") for v in l.get("vs", []) if v.get("t")]
-        linhas_out.append({"linha": l.get("c", ""), "destino": l.get("lt0", ""), "previsoes": horarios[:3]})
-    linhas_out.sort(key=lambda x: x["previsoes"][0] if x["previsoes"] else "99:99")
-    return {"demo": False, "hr": data.get("hr"), "linhas": linhas_out}
+        out.append({"cl": l.get("cl"), "linha": l.get("c", ""), "destino": l.get("lt0", ""),
+                    "previsoes": horarios[:3]})
+    out.sort(key=lambda x: x["previsoes"][0] if x["previsoes"] else "99:99")
+    return {"demo": False, "hr": data.get("hr"), "agora": agora_hhmm(), "linhas": out}
 
 
-# ----------------------------------------------------------------------------
-# Planejador de Itinerário (A -> B)
-# ----------------------------------------------------------------------------
 @app.get("/api/geocode")
-async def geocode(q: str = Query(..., min_length=3)):
+async def geocode(q: str = Query(..., min_length=3, max_length=120)):
+    """Endereço -> coordenadas (OpenStreetMap/Nominatim), restrito a São Paulo."""
     if DEMO:
         ql = q.lower()
-        presets = [
-            {"label": "Av. Paulista, 1578 - Bela Vista, São Paulo", "lat": -23.5614, "lon": -46.6559},
-            {"label": "Pinheiros / Largo da Batata, São Paulo", "lat": -23.5671, "lon": -46.6942},
-            {"label": "Terminal Parque Dom Pedro II, Centro, São Paulo", "lat": -23.5453, "lon": -46.6285},
-            {"label": "Terminal Lapa, Lapa, São Paulo", "lat": -23.5218, "lon": -46.7024},
-            {"label": "Vila Mariana / Metrô Ana Rosa, São Paulo", "lat": -23.5818, "lon": -46.6382},
-        ]
-        matched = [p for p in presets if ql in p["label"].lower()]
-        return matched or presets[:3]
-
-    cache_key = ("geo", q.strip().lower())
-    now = time.time()
-    hit = _cache.get(cache_key)
-    if hit and now - hit[0] < 86400:
-        return hit[1]
-
+        return [p for p in DEMO_PLACES if ql in p["nome"].lower()] or DEMO_PLACES[:1]
+    key = q.lower().strip()
+    if key in _geo_cache:
+        return _geo_cache[key]
+    termo = q if "paulo" in key else f"{q}, São Paulo"
     try:
         r = await client.get(
-            NOMINATIM_URL,
-            params={
-                "q": f"{q}, São Paulo, SP, Brasil",
-                "format": "json",
-                "limit": 5,
-                "addressdetails": 1,
-                "viewbox": "-46.83,-23.35,-46.36,-24.00",
-                "bounded": 0,
-            },
-            timeout=httpx.Timeout(10, connect=5),
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": termo, "format": "json", "limit": 5, "countrycodes": "br",
+                    "viewbox": "-46.95,-23.35,-46.35,-23.85", "bounded": 1, "accept-language": "pt-BR"},
+            headers={**UA, "Accept-Language": "pt-BR"},
         )
-        r.raise_for_status()
-        items = r.json()
-        out = [
-            {
-                "label": it.get("display_name", q).split(", Brasil")[0],
-                "lat": float(it["lat"]),
-                "lon": float(it["lon"]),
-            }
-            for it in items
-        ]
-        if len(_cache) > 800:
-            _cache.clear()
-        _cache[cache_key] = (now, out)
-        return out
-    except httpx.HTTPError as e:
-        raise HTTPException(502, f"Erro ao buscar endereço: {e}")
+        arr = r.json()
+    except Exception:
+        raise HTTPException(502, "Não consegui localizar o endereço agora. Tente de novo.")
+    out = [{"nome": x.get("display_name", ""), "lat": float(x["lat"]), "lon": float(x["lon"])}
+           for x in arr[:5]]
+    _geo_cache[key] = out
+    return out
 
 
 @app.get("/api/planejar")
-async def planejar(
-    olat: float,
-    olon: float,
-    dlat: float,
-    dlon: float,
-):
-    """
-    Calcula opções de trajeto entre origem (olat, olon) e destino (dlat, dlon):
-    - Caminhada direta se a distância for curta (< 1200 m)
-    - Linhas de ônibus com paradas próximas à origem e ao destino, com traçado nas ruas
-    """
-    walk_dist = round(dist_m(olat, olon, dlat, dlon))
-    walk_mins = max(1, round(walk_dist / 80))  # ~4.8 km/h
-    walk_geom = await road_geometry([(olat, olon), (dlat, dlon)])
-
-    options = []
-    if walk_dist <= 1300:
-        options.append({
-            "tipo": "walk",
-            "titulo": f"Caminhada direta ({walk_dist} m)",
-            "duracao_min": walk_mins,
-            "resumo": f"Siga a pé por ~{walk_mins} min até o destino.",
-            "legs": [
-                {
-                    "mode": "walk",
-                    "label": "A pé",
-                    "from": {"nome": "Origem", "lat": olat, "lon": olon},
-                    "to": {"nome": "Destino", "lat": dlat, "lon": dlon},
-                    "path": walk_geom,
-                }
-            ],
-        })
-
+async def planejar_ep(olat: float, olon: float, dlat: float, dlon: float):
     if DEMO:
-        line = DEMO_LINES[0]
-        p1 = (olat + (dlat - olat) * 0.2, olon + (dlon - olon) * 0.2)
-        p2 = (olat + (dlat - olat) * 0.8, olon + (dlon - olon) * 0.8)
-        bus_path = await road_geometry([p1, p2])
-        a_path = await road_geometry([(olat, olon), p1])
-        b_path = await road_geometry([p2, (dlat, dlon)])
-        bus_dist = dist_m(p1[0], p1[1], p2[0], p2[1])
-        bus_mins = max(4, round(bus_dist / 280)) + walk_mins
-        options.append({
-            "tipo": "bus_direct",
-            "titulo": f"Linha {line['letreiro']} → {line['ts']}",
-            "duracao_min": bus_mins,
-            "resumo": f"Caminhe até o ponto de embarque, pegue o {line['letreiro']} e siga até o destino.",
-            "legs": [
-                {"mode": "walk", "label": "Acesso a pé", "from": {"nome": "Origem", "lat": olat, "lon": olon}, "to": {"nome": "Embarque", "lat": p1[0], "lon": p1[1]}, "path": a_path},
-                {"mode": "bus", "label": line["letreiro"], "cl": line["cl"], "from": {"nome": "Embarque", "lat": p1[0], "lon": p1[1]}, "to": {"nome": "Desembarque", "lat": p2[0], "lon": p2[1]}, "path": bus_path},
-                {"mode": "walk", "label": "Caminhada final", "from": {"nome": "Desembarque", "lat": p2[0], "lon": p2[1]}, "to": {"nome": "Destino", "lat": dlat, "lon": dlon}, "path": b_path},
-            ],
-        })
-        return {"options": options}
-
-    # Modo real: busca linhas ativas próximas à origem e ao destino
-    pos = await sptrans("/Posicao", ttl=10)
-    orig_lines = {}
-    dest_lines = {}
-    for line in pos.get("l", []):
-        cl = line.get("cl")
-        if cl is None:
-            continue
-        vs = line.get("vs", [])
-        if not vs:
-            continue
-        d_o = min(dist_m(olat, olon, v["py"], v["px"]) for v in vs)
-        d_d = min(dist_m(dlat, dlon, v["py"], v["px"]) for v in vs)
-        if d_o <= 1800:
-            orig_lines[cl] = (line.get("c", ""), line.get("lt0", ""), d_o)
-        if d_d <= 1800:
-            dest_lines[cl] = (line.get("c", ""), line.get("lt0", ""), d_d)
-
-    common_cls = sorted(
-        set(orig_lines.keys()) & set(dest_lines.keys()),
-        key=lambda cl: orig_lines[cl][2] + dest_lines[cl][2],
-    )[:4]
-
-    for cl in common_cls:
-        try:
-            stops = await stops_of_line(cl)
-            if len(stops) < 2:
-                continue
-            s_orig = min(stops, key=lambda s: dist_m(olat, olon, s["lat"], s["lon"]))
-            s_dest = min(stops, key=lambda s: dist_m(dlat, dlon, s["lat"], s["lon"]))
-            idx_o = stops.index(s_orig)
-            idx_d = stops.index(s_dest)
-            if idx_o >= idx_d:
-                continue
-            seg_stops = stops[idx_o : idx_d + 1]
-            bus_path = await road_geometry([(s["lat"], s["lon"]) for s in seg_stops])
-            a_path = await road_geometry([(olat, olon), (s_orig["lat"], s_orig["lon"])])
-            b_path = await road_geometry([(s_dest["lat"], s_dest["lon"]), (dlat, dlon)])
-            seg_m = sum(
-                dist_m(seg_stops[i]["lat"], seg_stops[i]["lon"], seg_stops[i + 1]["lat"], seg_stops[i + 1]["lon"])
-                for i in range(len(seg_stops) - 1)
-            )
-            eta_min = max(3, round(seg_m / 260)) + max(1, round(dist_m(olat, olon, s_orig["lat"], s_orig["lon"]) / 80))
-            code, dest_name, _ = orig_lines[cl]
-            options.append({
-                "tipo": "bus_direct",
-                "titulo": f"Linha {code} → {dest_name}",
-                "duracao_min": eta_min,
-                "resumo": f"Embarque em {s_orig['nome']} e desça em {s_dest['nome']}.",
-                "legs": [
-                    {"mode": "walk", "label": "A pé até o ponto", "from": {"nome": "Origem", "lat": olat, "lon": olon}, "to": s_orig, "path": a_path},
-                    {"mode": "bus", "label": code, "cl": cl, "from": s_orig, "to": s_dest, "path": bus_path},
-                    {"mode": "walk", "label": "A pé até o destino", "from": s_dest, "to": {"nome": "Destino", "lat": dlat, "lon": dlon}, "path": b_path},
-                ],
-            })
-        except Exception:
-            continue
-
-    options.sort(key=lambda o: o["duracao_min"])
-    return {"options": options}
+        return demo_plan(olat, olon, dlat, dlon)
+    return await planejar(olat, olon, dlat, dlon)
 
 
-# ----------------------------------------------------------------------------
-# Alertas (Chegada no ponto / Desembarque)
-# ----------------------------------------------------------------------------
-class AlertCreate(BaseModel):
-    kind: str = "arrival"  # "arrival" | "alight"
-    title: str
-    cp: int | None = None
-    line: str | None = None
-    threshold_min: int = 5
-    target_lat: float | None = None
-    target_lon: float | None = None
-    radius_m: int = 300
-
-
-@app.get("/api/alertas")
-async def list_alerts():
-    return {"alerts": list(_alerts.values())}
-
-
-@app.post("/api/alertas")
-async def create_alert(payload: AlertCreate):
-    aid = str(uuid.uuid4())[:8]
-    item = {
-        "id": aid,
-        "kind": payload.kind,
-        "title": payload.title,
-        "cp": payload.cp,
-        "line": payload.line,
-        "threshold_min": payload.threshold_min,
-        "target_lat": payload.target_lat,
-        "target_lon": payload.target_lon,
-        "radius_m": payload.radius_m,
-        "triggered": False,
-        "reason": None,
-        "created_at": datetime.now(TZ).strftime("%H:%M"),
-    }
-    _alerts[aid] = item
-    return item
-
-
-@app.delete("/api/alertas/{aid}")
-async def delete_alert(aid: str):
-    _alerts.pop(aid, None)
-    return {"ok": True}
-
-
-@app.get("/api/alertas/verificar")
-async def check_alerts():
-    """Avalia alertas de chegada com base nas previsões atuais da parada."""
-    now = datetime.now(TZ)
-    triggered_now = []
-
-    for aid, al in list(_alerts.items()):
-        if al["triggered"] or al["kind"] != "arrival" or not al.get("cp"):
-            continue
-        try:
-            prev = await previsao(al["cp"])
-            for l in prev.get("linhas", []):
-                if al.get("line") and al["line"].lower() not in (l.get("linha") or "").lower():
-                    continue
-                for hhmm in l.get("previsoes", []):
-                    try:
-                        h, m = map(int, hhmm.split(":"))
-                        target_dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
-                        if target_dt < now - timedelta(minutes=1):
-                            target_dt += timedelta(days=1)
-                        diff_min = (target_dt - now).total_seconds() / 60.0
-                        if 0 <= diff_min <= al["threshold_min"]:
-                            al["triggered"] = True
-                            al["reason"] = f"Linha {l['linha']} prevista para {hhmm} (~{max(1, round(diff_min))} min)."
-                            triggered_now.append(al)
-                            break
-                    except ValueError:
-                        continue
-                if al["triggered"]:
-                    break
-        except Exception:
-            continue
-
-    return {"triggered": triggered_now, "alerts": list(_alerts.values())}
+@app.get("/api/pe")
+async def caminhada(lat1: float, lon1: float, lat2: float, lon2: float):
+    """Trecho a pé: pelas ruas (se houver ORS_API_KEY) ou em linha reta."""
+    reta = [[lat1, lon1], [lat2, lon2]]
+    if not ORS_KEY:
+        return {"pts": reta, "real": False}
+    try:
+        r = await client.post(
+            "https://api.openrouteservice.org/v2/directions/foot-walking/geojson",
+            json={"coordinates": [[lon1, lat1], [lon2, lat2]]},
+            headers={"Authorization": ORS_KEY, "Content-Type": "application/json"},
+            timeout=15,
+        )
+        coords = r.json()["features"][0]["geometry"]["coordinates"]
+        return {"pts": [[c[1], c[0]] for c in coords], "real": True}
+    except Exception:
+        return {"pts": reta, "real": False}
 
 
 # ----------------------------------------------------------------------------
@@ -730,7 +800,8 @@ async def manifest():
     return JSONResponse({
         "name": "BusSP",
         "short_name": "BusSP",
-        "description": "Ônibus de São Paulo em tempo real, rotas nas ruas e alertas",
+        "description": "Ônibus de São Paulo em tempo real",
+        "lang": "pt-BR",
         "start_url": "/",
         "display": "standalone",
         "background_color": "#0b0d10",
@@ -755,12 +826,14 @@ async def icon():
 async def sw():
     js = """
 const CACHE = 'bussp-v4';
-self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.add('/')).catch(()=>{})); self.skipWaiting(); });
+self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(CACHE).then(c => c.add('/')).catch(() => {})); });
 self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', e => {
-  if (e.request.method !== 'GET' || new URL(e.request.url).pathname.startsWith('/api/')) return;
+  const u = new URL(e.request.url);
+  if (e.request.method !== 'GET' || u.pathname.startsWith('/api/')) return;
   e.respondWith(fetch(e.request).catch(() => caches.match(e.request).then(r => r || caches.match('/'))));
 });
+self.addEventListener('notificationclick', e => { e.notification.close(); e.waitUntil(self.clients.openWindow('/')); });
 """
     return Response(js, media_type="application/javascript", headers={"Service-Worker-Allowed": "/"})
 
@@ -785,32 +858,39 @@ HTML = r"""<!doctype html>
 <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
 <style>
-  :root { --ink:#0b0d10; --panel:#14181d; --panel2:#1b2127; --line:#2a3139; --text:#e8eaed; --mut:#8b94a0; --amber:#ffb000; --blue:#4da3ff; --red:#ff7a6b; --ok:#38d399; }
+  :root { --ink:#0b0d10; --panel:#14181d; --panel2:#1b2127; --line:#2a3139; --text:#e8eaed; --mut:#8b94a0;
+          --amber:#ffb000; --blue:#4da3ff; --red:#ff7a6b; }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
-  html, body { height:100%; margin:0; background:var(--ink); color:var(--text); font:400 16px/1.35 'Barlow', system-ui, sans-serif; }
-  button, input, select { font-family:inherit; }
-  button { cursor:pointer; }
-  button:focus-visible, input:focus-visible, select:focus-visible { outline:2px solid var(--amber); outline-offset:2px; }
+  html, body { height:100%; margin:0; background:var(--ink); color:var(--text); font:400 16px/1.35 'Barlow', system-ui, sans-serif; overflow:hidden; }
+  button { font-family:inherit; cursor:pointer; color:inherit; }
+  button:focus-visible, input:focus-visible { outline:2px solid var(--amber); outline-offset:2px; }
 
   #map { position:fixed; inset:0; background:var(--ink); }
   .leaflet-container { background:var(--ink); font-family:inherit; }
-  .tiles-dark { filter:invert(1) hue-rotate(180deg) brightness(.92) contrast(.9) saturate(.75); }
   .leaflet-popup-content-wrapper, .leaflet-popup-tip { background:var(--panel); color:var(--text); border:1px solid var(--line); }
   .leaflet-popup-content { margin:10px 14px; line-height:1.4; }
 
   #top { position:fixed; z-index:1000; top:calc(10px + env(safe-area-inset-top)); left:10px; right:10px; }
-  #searchbar { display:flex; align-items:center; gap:10px; height:50px; padding:0 6px 0 14px; background:rgba(20,24,29,.93); -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px);
-               border:1px solid var(--line); border-radius:16px; box-shadow:0 8px 28px rgba(0,0,0,.45); }
+  #searchbar { display:flex; align-items:center; gap:8px; height:52px; padding:0 6px 0 14px; background:rgba(20,24,29,.94);
+               -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px); border:1px solid var(--line); border-radius:16px; box-shadow:0 8px 28px rgba(0,0,0,.45); }
   #searchbar:focus-within { border-color:var(--amber); }
-  #searchbar svg { flex:none; color:var(--mut); }
+  #searchbar > svg { flex:none; color:var(--mut); }
   #q { flex:1; min-width:0; background:none; border:0; outline:0; color:var(--text); font:500 17px 'Barlow', sans-serif; }
   #q::placeholder { color:var(--mut); }
-  #clear { display:none; width:38px; height:38px; border:0; border-radius:12px; background:none; color:var(--mut); font-size:22px; }
-  .top-pills { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
-  .pill { background:rgba(20,24,29,.94); color:var(--text); border:1px solid var(--line); border-radius:20px; padding:5px 12px; font-size:13px; font-weight:500; }
-  .pill.active { background:var(--amber); color:#000; border-color:var(--amber); font-weight:600; }
-  #demo { display:none; background:var(--amber); color:#000; font-weight:600; font-size:13px; border-radius:20px; padding:5px 12px; }
-  #results { display:none; margin-top:8px; max-height:50vh; overflow:auto; background:rgba(20,24,29,.97); border:1px solid var(--line); border-radius:16px; box-shadow:0 12px 32px rgba(0,0,0,.5); }
+  .ibtn { flex:none; width:40px; height:40px; border:0; border-radius:12px; background:none; color:var(--mut); display:grid; place-items:center; }
+  #clear { display:none; font-size:22px; }
+  #planBtn { background:var(--panel2); color:var(--amber); border:1px solid var(--line); }
+  #demo { display:none; margin-top:8px; width:max-content; max-width:100%; background:var(--amber); color:#000; font-weight:600; font-size:13px; border-radius:20px; padding:4px 12px; }
+  #results { display:none; margin-top:8px; max-height:52vh; overflow:auto; background:rgba(20,24,29,.97); border:1px solid var(--line); border-radius:16px; box-shadow:0 12px 32px rgba(0,0,0,.5); }
+
+  #zoomBox { position:fixed; z-index:900; right:10px; top:calc(84px + env(safe-area-inset-top)); display:flex; flex-direction:column; overflow:hidden;
+             border:1px solid var(--line); border-radius:14px; background:var(--panel); box-shadow:0 6px 18px rgba(0,0,0,.45); }
+  #zoomBox button { width:44px; height:44px; border:0; background:none; font:500 24px/1 'Barlow', sans-serif; }
+  #zoomBox button + button { border-top:1px solid var(--line); }
+
+  #toast { position:fixed; z-index:1100; left:50%; top:calc(78px + env(safe-area-inset-top)); transform:translate(-50%,-8px); opacity:0; pointer-events:none;
+           background:#000; color:var(--amber); border:1px solid #5a4000; border-radius:12px; padding:9px 14px; font-weight:600; max-width:calc(100% - 40px); text-align:center; transition:opacity .25s, transform .25s; }
+  #toast.show { opacity:1; transform:translate(-50%,0); }
 
   .sec { color:var(--mut); font-size:13px; font-weight:500; padding:12px 14px 4px; }
   .row { display:flex; align-items:center; gap:12px; padding:11px 14px; border-bottom:1px solid var(--line); cursor:pointer; }
@@ -825,8 +905,9 @@ HTML = r"""<!doctype html>
   .led-tag { flex:none; font:700 18px/1.3 'Barlow Condensed', sans-serif; background:#000; color:var(--amber); border:1px solid #5a4000; border-radius:7px; padding:0 8px; white-space:nowrap; text-shadow:0 0 6px rgba(255,176,0,.5); }
 
   #sheet { position:fixed; z-index:1000; left:10px; right:10px; bottom:calc(10px + env(safe-area-inset-bottom)); max-height:48vh; display:flex; flex-direction:column;
-           background:rgba(20,24,29,.96); -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px); border:1px solid var(--line); border-radius:22px; box-shadow:0 -4px 30px rgba(0,0,0,.5); }
-  #sheetBody { overflow:auto; padding:16px 16px 8px; }
+           background:rgba(20,24,29,.95); -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px); border:1px solid var(--line); border-radius:22px; box-shadow:0 -4px 30px rgba(0,0,0,.5); }
+  #sheetBody { overflow:auto; min-height:0; padding:16px 16px 8px; overscroll-behavior:contain; }
+  #sheetBody > :first-child { margin-top:0; }
   #sheetBody .row { padding:10px 2px; }
   .foot { padding:0 16px 10px; font-size:11px; color:#5d6670; }
   #loc { position:absolute; right:4px; top:-58px; width:46px; height:46px; border-radius:50%; display:grid; place-items:center; background:var(--panel); border:1px solid var(--line); color:var(--text); box-shadow:0 6px 18px rgba(0,0,0,.45); }
@@ -842,33 +923,55 @@ HTML = r"""<!doctype html>
   .star.on svg { fill:var(--amber); }
 
   .lab { color:var(--mut); font-size:13px; font-weight:500; margin:14px 0 6px; }
-  .lab.first { margin-top:0; }
   .leds { display:flex; flex-wrap:wrap; gap:8px; padding-bottom:4px; }
   .led { display:inline-flex; align-items:center; gap:8px; padding:5px 10px; background:#000; color:var(--amber); border:1px solid #5a4000; border-radius:10px; font:700 21px/1.2 'Barlow Condensed', sans-serif; box-shadow:0 0 12px rgba(255,176,0,.12); }
   .led .n { font:600 12px/1.5 'Barlow', sans-serif; color:#000; background:var(--amber); border-radius:9px; padding:0 6px; min-width:18px; text-align:center; }
   .chipstop { display:inline-flex; align-items:center; gap:2px; max-width:100%; padding:7px 12px 7px 4px; background:var(--panel2); color:var(--text); border:1px solid var(--line); border-radius:12px; font:500 15px 'Barlow', sans-serif; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 
-  .pv { display:flex; align-items:center; gap:12px; padding:10px 0; border-bottom:1px solid var(--line); }
+  .pv { display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:10px 0; border-bottom:1px solid var(--line); }
   .pv:last-child { border-bottom:0; }
-  .pv .d { flex:1; min-width:0; color:var(--mut); font-size:14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pv .d { flex:1; min-width:80px; color:var(--mut); font-size:14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .times { display:flex; gap:6px; flex:none; }
   .time { font:700 18px/1.2 'Barlow Condensed', sans-serif; color:var(--amber); background:#1d1600; border-radius:7px; padding:1px 8px; }
+  .thr { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:6px; color:var(--mut); font-size:13px; }
+  .chip { padding:5px 10px; border-radius:20px; border:1px solid var(--line); background:var(--panel2); color:var(--text); font-size:13px; }
+  .chip.on { border-color:var(--amber); color:var(--amber); background:#1d1600; }
+  .bell { flex:none; width:36px; height:36px; border-radius:11px; border:1px solid var(--line); background:var(--panel2); color:var(--mut); display:grid; place-items:center; }
+  .bell.on { color:var(--amber); border-color:#5a4000; background:#1d1600; }
 
-  .field { display:flex; gap:8px; margin-bottom:8px; }
-  .field input, .field select { flex:1; min-width:0; background:var(--panel2); color:var(--text); border:1px solid var(--line); border-radius:12px; padding:9px 12px; font-size:14px; }
-  .btn-amber { background:var(--amber); color:#000; border:0; border-radius:12px; padding:9px 14px; font-weight:600; font-size:14px; }
-  .btn-sub { background:var(--panel2); color:var(--text); border:1px solid var(--line); border-radius:12px; padding:9px 12px; font-size:13px; }
-  .geo-list { background:var(--panel2); border:1px solid var(--line); border-radius:12px; margin-bottom:8px; max-height:140px; overflow:auto; }
-  .geo-item { padding:8px 12px; border-bottom:1px solid var(--line); font-size:13px; cursor:pointer; }
-  .geo-item:last-child { border-bottom:0; }
-  .opt-card { background:var(--panel2); border:1px solid var(--line); border-radius:14px; padding:11px 12px; margin-bottom:8px; cursor:pointer; }
-  .opt-card:hover { border-color:var(--amber); }
-  .opt-top { display:flex; justify-content:space-between; align-items:center; font-weight:600; }
-  .opt-badge { font-family:'Barlow Condensed',sans-serif; font-size:16px; color:var(--amber); }
+  .alert { display:flex; align-items:center; gap:10px; padding:9px 0; border-bottom:1px solid var(--line); }
+  .alert .t { flex:1; min-width:0; display:flex; flex-direction:column; }
+  .alert .t b { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .alert .t span { color:var(--mut); font-size:13px; }
+  .x { flex:none; width:34px; height:34px; border:0; background:none; color:var(--mut); font-size:22px; }
 
-  .alert-card { display:flex; align-items:center; justify-content:space-between; gap:10px; background:var(--panel2); border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin-bottom:8px; }
-  .alert-card.fired { border-color:var(--ok); }
-  .alert-del { background:none; border:1px solid var(--line); color:var(--red); border-radius:8px; padding:4px 8px; font-size:12px; }
+  .fld { display:flex; align-items:center; gap:8px; background:var(--panel2); border:1px solid var(--line); border-radius:14px; padding:4px 4px 4px 12px; margin-bottom:8px; }
+  .fld:focus-within { border-color:var(--amber); }
+  .fld input { flex:1; min-width:0; background:none; border:0; outline:0; color:var(--text); font:500 16px 'Barlow', sans-serif; padding:8px 0; }
+  .fld input::placeholder { color:var(--mut); }
+  .dot { flex:none; width:12px; height:12px; border-radius:50%; }
+  .dot.o { background:var(--blue); box-shadow:0 0 0 3px rgba(77,163,255,.25); }
+  .dot.d { background:var(--red); box-shadow:0 0 0 3px rgba(255,122,107,.25); }
+  .mini { flex:none; width:36px; height:36px; border-radius:10px; border:1px solid var(--line); background:var(--panel); display:grid; place-items:center; color:var(--text); }
+  .cta { width:100%; height:46px; border:0; border-radius:14px; background:var(--amber); color:#000; font:600 16px 'Barlow', sans-serif; margin:4px 0 12px; }
+  .hint { background:#1d1600; color:var(--amber); border-radius:12px; padding:8px 12px; font-size:14px; margin-bottom:8px; }
+
+  .opt { display:block; width:100%; text-align:left; padding:12px; margin-bottom:8px; background:var(--panel2); border:1px solid var(--line); border-radius:14px; color:var(--text); }
+  .opt:active { background:#232a32; }
+  .opt-top { display:flex; justify-content:space-between; align-items:baseline; gap:8px; }
+  .opt-top b { font:700 24px/1.1 'Barlow Condensed', sans-serif; color:var(--amber); }
+  .opt-top span { font-size:13px; color:var(--mut); }
+  .opt-legs { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:8px 0 4px; }
+  .arr { color:var(--mut); }
+  .opt-sub { font-size:13px; color:var(--mut); }
+  .leg { display:flex; align-items:center; gap:12px; width:100%; padding:11px 12px; margin-bottom:8px; background:var(--panel2); border:1px solid var(--line); border-radius:14px; text-align:left; color:var(--text); }
+  .leg.walk { border-style:dashed; background:transparent; color:var(--mut); }
+  .leg .t { flex:1; min-width:0; display:flex; flex-direction:column; gap:2px; }
+  .leg .t b { font-weight:600; }
+  .leg .t span { font-size:14px; color:var(--mut); }
+  .leg .ic { flex:none; color:var(--mut); }
+  .leg .go { flex:none; color:var(--amber); font-size:14px; font-weight:600; }
+  .foot2 { font-size:12px; color:#5d6670; margin:6px 2px 0; }
 
   .msg { color:var(--mut); padding:6px 2px 12px; font-size:15px; }
   .err { padding:2px 2px 12px; }
@@ -880,6 +983,10 @@ HTML = r"""<!doctype html>
   body.zlow .bus { width:9px; height:9px; padding:0; border:0; border-radius:50%; background:var(--amber); }
   body.zlow .bus span { display:none; }
   .stop { position:absolute; width:18px; height:18px; margin:-9px 0 0 -9px; border-radius:50%; background:var(--amber); border:3px solid #fff; box-shadow:0 0 0 6px rgba(255,176,0,.25); }
+  .stop.end { background:var(--red); box-shadow:0 0 0 6px rgba(255,122,107,.25); }
+  .dotm { width:16px; height:16px; margin:-8px 0 0 -8px; border-radius:50%; border:3px solid #fff; box-shadow:0 2px 8px rgba(0,0,0,.5); }
+  .dotm.o { background:var(--blue); }
+  .dotm.d { background:var(--red); }
   .me { position:absolute; width:18px; height:18px; margin:-9px 0 0 -9px; border-radius:50%; background:var(--blue); border:3px solid #fff; animation:pulse 2s infinite; }
   @keyframes pulse { 0% { box-shadow:0 0 0 0 rgba(77,163,255,.6); } 100% { box-shadow:0 0 0 18px rgba(77,163,255,0); } }
   @media (prefers-reduced-motion: reduce) { .me { animation:none; } }
@@ -888,528 +995,608 @@ HTML = r"""<!doctype html>
 <body>
 <div id="map"></div>
 
+<div id="zoomBox">
+  <button id="zin" aria-label="Aproximar">+</button>
+  <button id="zout" aria-label="Afastar">&minus;</button>
+</div>
+
 <div id="top">
   <div id="searchbar">
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
     <input id="q" type="search" placeholder="Linha ou parada" autocomplete="off" enterkeyhint="search">
-    <button id="clear" aria-label="Limpar busca">&times;</button>
+    <button id="clear" class="ibtn" aria-label="Limpar busca">&times;</button>
+    <button id="planBtn" class="ibtn" aria-label="Planejar trajeto" title="Planejar trajeto"></button>
   </div>
-  <div class="top-pills">
-    <button class="pill active" id="tabNearby">Por perto</button>
-    <button class="pill" id="tabPlan">Rota A → B</button>
-    <button class="pill" id="tabAlerts">Alertas</button>
-    <div id="demo">Modo demonstração</div>
-  </div>
+  <div id="demo">Modo demonstração: dados fictícios</div>
   <div id="results"></div>
 </div>
 
+<div id="toast" role="status"></div>
+
 <div id="sheet">
-  <button id="loc" aria-label="Minha localização">
-    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
-  </button>
-  <div id="sheetBody"><div class="msg">Carregando ônibus por perto…</div></div>
-  <div class="foot">&copy; OpenStreetMap contributors &bull; Rotas via OSRM</div>
+  <button id="loc" aria-label="Minha localização"></button>
+  <div id="sheetBody"></div>
+  <div class="foot">Ônibus: SPTrans Olho Vivo · Mapa: OpenStreetMap, CARTO · Ruas: OSRM</div>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
 <script>
+/* ============================ utilidades ============================ */
 const $ = s => document.querySelector(s);
+const enc = encodeURIComponent;
 const sheet = $('#sheetBody');
-let me = null, meMarker = null, timer = null, watchId = null;
-let mode = { type: 'nearby' };               // nearby | line | stop | planner | alerts
-let lastNearby = null, nearFail = 0;
-let nearStops = [], lastStopsAt = 0, lastStopsPos = null;
-let alertsCache = [];
-const notifiedIds = new Set();
-
-const routeLayer = L.layerGroup(), nearLayer = L.layerGroup(), stopLayer = L.layerGroup(), busLayer = L.layerGroup();
-const map = L.map('map', { zoomControl: false, attributionControl: false }).setView([-23.5505, -46.6333], 15);
-L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, className: 'tiles-dark' }).addTo(map);
-routeLayer.addTo(map); nearLayer.addTo(map); stopLayer.addTo(map); busLayer.addTo(map);
-function syncZoom() { document.body.classList.toggle('zlow', map.getZoom() < 15); }
-map.on('zoomend', syncZoom); syncZoom();
-
-function esc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+const SP = [-23.5505, -46.6333];
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const short = l => String(l || '').split('-')[0];
-const errHtml = msg => '<div class="err"><b>A SPTrans não respondeu.</b><span>' + esc(msg) + '</span></div>';
+const errHtml = msg => '<div class="err"><b>Não consegui atualizar agora.</b><span>' + esc(msg) + '</span></div>';
 
-function setActiveTab(name) {
-  $('#tabNearby').classList.toggle('active', name === 'nearby');
-  $('#tabPlan').classList.toggle('active', name === 'planner');
-  $('#tabAlerts').classList.toggle('active', name === 'alerts');
+const ICON = {
+  back: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>',
+  star: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 17l-5.2 2.7 1-5.9-4.3-4.1 5.9-.8z"/></svg>',
+  bell: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>',
+  pin: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>',
+  map: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M9 4L3 6v14l6-2 6 2 6-2V4l-6 2z"/><path d="M9 4v14M15 6v14"/></svg>',
+  walk: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2"/><path d="M9 22l1-7-2-3 3-3 3 3 2 1"/></svg>',
+  route: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M8.5 19H14a3.5 3.5 0 0 0 0-7h-4a3.5 3.5 0 0 1 0-7h5.5"/></svg>'
+};
+const BACK = '<button class="back" id="back" aria-label="Voltar">' + ICON.back + '</button>';
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+};
+const favs = () => store.get('bussp:fav', []);
+const favKey = f => f.t + ':' + (f.t === 'line' ? f.cl : f.cp);
+function toggleFav(f) {
+  const a = favs(), i = a.findIndex(x => favKey(x) === favKey(f));
+  if (i >= 0) a.splice(i, 1); else a.unshift(f);
+  store.set('bussp:fav', a.slice(0, 20));
+  return i < 0;
 }
+const isFav = f => favs().some(x => favKey(x) === favKey(f));
+function starBtn(f) {
+  const on = isFav(f);
+  return '<button class="star' + (on ? ' on' : '') + '" id="star" aria-label="Favoritar" aria-pressed="' + on + '">' + ICON.star + '</button>';
+}
+function bindStar(f) {
+  const b = $('#star');
+  if (b) b.onclick = () => { const on = toggleFav(f); b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); };
+}
+function bindHead(f, back) { $('#back').onclick = back; bindStar(f); }
 
-async function api(path, opts = {}) {
+const alerts = () => store.get('bussp:alerts', []).filter(a => Date.now() - (a.created || 0) < 6 * 3600e3);
+const saveAlerts = a => store.set('bussp:alerts', a.slice(0, 20));
+
+async function api(path) {
   let r;
-  try { r = await fetch(path, opts); } catch (e) { throw new Error('Sem conexão com o servidor do BusSP.'); }
+  try { r = await fetch(path); } catch (e) { throw new Error('Sem conexão com o BusSP.'); }
   if (!r.ok) {
     let m = 'Erro ' + r.status;
-    try { const j = await r.json(); if (j.detail) m = j.detail; } catch (e) {}
+    try { const j = await r.json(); if (typeof j.detail === 'string') m = j.detail; } catch (e) {}
     throw new Error(m);
   }
   return r.json();
 }
 
-/* ---------- favoritos ---------- */
-const FKEY = 'bussp:fav';
-function favs() { try { return JSON.parse(localStorage.getItem(FKEY) || '[]'); } catch (e) { return []; } }
-function saveFavs(a) { try { localStorage.setItem(FKEY, JSON.stringify(a.slice(0, 20))); } catch (e) {} }
-const favId = f => f.t + ':' + (f.t === 'line' ? f.cl : f.cp);
-function isFav(f) { return favs().some(x => favId(x) === favId(f)); }
-function toggleFav(f) {
-  const a = favs(), i = a.findIndex(x => favId(x) === favId(f));
-  if (i >= 0) a.splice(i, 1); else a.unshift(f);
-  saveFavs(a);
-  return i < 0;
-}
-const STAR_SVG = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 17l-5.2 2.7 1-5.9-4.3-4.1 5.9-.8z"/></svg>';
-function starBtn(f) { const on = isFav(f); return '<button class="star' + (on ? ' on' : '') + '" id="star" aria-label="Favoritar" aria-pressed="' + on + '">' + STAR_SVG + '</button>'; }
-function bindStar(f) {
-  const b = $('#star'); if (!b) return;
-  b.onclick = () => { const on = toggleFav(f); b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); };
+function minsAte(hhmm, ref) {
+  const [h, m] = hhmm.split(':').map(Number), [h2, m2] = ref.split(':').map(Number);
+  let d = (h * 60 + m) - (h2 * 60 + m2);
+  if (d < -720) d += 1440;
+  return d;
 }
 
-/* ---------- mapa ---------- */
-function fitTo(pts) {
+let toastT;
+function toast(msg, ms = 2600) {
+  const t = $('#toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), ms);
+}
+
+function beep() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext, ctx = new AC();
+    [0, 0.3].forEach(t => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = 880;
+      g.gain.setValueAtTime(0.18, ctx.currentTime + t);
+      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + t + 0.25);
+      o.connect(g); g.connect(ctx.destination);
+      o.start(ctx.currentTime + t); o.stop(ctx.currentTime + t + 0.27);
+    });
+  } catch (e) {}
+}
+
+async function notify(title, body) {
+  toast(title + ': ' + body, 5000);
+  beep();
+  if (navigator.vibrate) navigator.vibrate([250, 120, 250]);
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    const reg = navigator.serviceWorker ? await navigator.serviceWorker.getRegistration() : null;
+    if (reg) reg.showNotification(title, { body, tag: 'bussp-alerta', icon: '/icon.svg', renotify: true });
+    else new Notification(title, { body });
+  } catch (e) {}
+}
+
+function getMe() {
+  return new Promise((ok, err) => {
+    if (!navigator.geolocation) return err(new Error('Localização indisponível neste aparelho.'));
+    navigator.geolocation.getCurrentPosition(
+      p => ok([p.coords.latitude, p.coords.longitude]),
+      () => err(new Error('Permita o acesso à localização para usar “minha localização”.')),
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 });
+  });
+}
+
+/* ============================ mapa ============================ */
+const map = L.map('map', { zoomControl: false, attributionControl: false, minZoom: 11, maxZoom: 20 }).setView(SP, 16);
+L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+  subdomains: 'abcd', maxZoom: 20, maxNativeZoom: 19, detectRetina: true,
+  attribution: '&copy; OpenStreetMap &copy; CARTO'
+}).addTo(map);
+
+const LR = {
+  route: L.layerGroup().addTo(map),
+  near: L.layerGroup().addTo(map),
+  stops: L.layerGroup().addTo(map),
+  buses: L.layerGroup().addTo(map),
+  plan: L.layerGroup().addTo(map)
+};
+let meMarker = null;
+
+$('#zin').onclick = () => map.zoomIn();
+$('#zout').onclick = () => map.zoomOut();
+function syncZoom() { document.body.classList.toggle('zlow', map.getZoom() < 15); }
+map.on('zoomend', syncZoom); syncZoom();
+
+function clearMap() { Object.values(LR).forEach(l => l.clearLayers()); }
+function sheetH() { return $('#sheet').offsetHeight; }
+function fitTo(pts, maxZ = 17) {
+  pts = pts.filter(p => Array.isArray(p) && p.length === 2);
   if (!pts.length) return;
-  map.fitBounds(pts, { paddingTopLeft: [30, 110], paddingBottomRight: [30, Math.round(innerHeight * 0.5)], maxZoom: 16 });
+  map.fitBounds(pts, { paddingTopLeft: [24, 96], paddingBottomRight: [24, sheetH() + 20], maxZoom: maxZ });
 }
-function clearMap() { busLayer.clearLayers(); stopLayer.clearLayers(); routeLayer.clearLayers(); nearLayer.clearLayers(); }
+function centerOn(ll, z) {
+  map.setView(ll, z, { animate: false });
+  map.panBy([0, Math.round(sheetH() / 2)], { animate: false });
+}
+function setMe(ll) {
+  S.me = ll;
+  if (!meMarker) meMarker = L.marker(ll, { icon: L.divIcon({ className: '', iconSize: [0, 0], html: '<div class="me"></div>' }), interactive: false, zIndexOffset: 1000 }).addTo(map);
+  else meMarker.setLatLng(ll);
+}
 
+const busIcon = b => L.divIcon({ className: '', iconSize: [0, 0], html: '<div class="bus"><span>' + esc(short(b.l)) + '</span></div>' });
 function drawBuses(buses) {
-  busLayer.clearLayers();
+  LR.buses.clearLayers();
   buses.forEach(b => {
-    const icon = L.divIcon({ className: '', html: '<div class="bus"><span>' + esc(short(b.l)) + '</span></div>', iconSize: [0, 0] });
-    const m = L.marker([b.lat, b.lon], { icon });
+    const m = L.marker([b.lat, b.lon], { icon: busIcon(b) });
     m.bindPopup('<b>' + esc(b.l) + '</b>' + (b.d ? '<br>' + esc(b.d) : '') + '<br>Veículo ' + esc(b.p) + (b.acess ? '<br>Acessível' : ''));
-    busLayer.addLayer(m);
+    m.addTo(LR.buses);
   });
 }
-
-function drawRoute(stops, exactPoly) {
-  routeLayer.clearLayers();
-  const linePts = (exactPoly && exactPoly.length > 1) ? exactPoly : stops.map(s => [s.lat, s.lon]);
-  if (linePts.length > 1) {
-    L.polyline(linePts, { color: '#ffb000', weight: 4, opacity: 0.85 }).addTo(routeLayer);
-  }
-  stops.forEach(s => L.circleMarker([s.lat, s.lon], { radius: 5, color: '#ffb000', weight: 2, fillColor: '#0b0d10', fillOpacity: 1 })
-    .on('click', () => openStop(s)).addTo(routeLayer));
+function stopDot(s) {
+  return L.circleMarker([s.lat, s.lon], { radius: 5, color: '#ffb000', weight: 2, fillColor: '#0b0d10', fillOpacity: 1 })
+    .on('click', () => openStop(s));
 }
-
+function drawStops(stops) { LR.stops.clearLayers(); stops.forEach(s => stopDot(s).addTo(LR.stops)); }
 function drawNearStops() {
-  nearLayer.clearLayers();
-  if (mode.type !== 'nearby') return;
-  nearStops.forEach(s => L.circleMarker([s.lat, s.lon], { radius: 7, color: '#fff', weight: 2, fillColor: '#0b0d10', fillOpacity: 1 })
-    .on('click', () => openStop(s)).addTo(nearLayer));
+  LR.near.clearLayers();
+  if (S.mode.t !== 'near') return;
+  S.nearStops.forEach(s => stopDot(s).addTo(LR.near));
+}
+function drawRoute(segs) {
+  LR.route.clearLayers();
+  const pts = segs.flat();
+  if (pts.length < 2) return;
+  L.polyline(pts, { color: '#000', weight: 8, opacity: 0.55, lineJoin: 'round' }).addTo(LR.route);
+  L.polyline(pts, { color: '#ffb000', weight: 4, opacity: 0.95, lineJoin: 'round' }).addTo(LR.route);
+}
+function pinMarker(lat, lon, cls, layer, onclick) {
+  const m = L.marker([lat, lon], { icon: L.divIcon({ className: '', iconSize: [0, 0], html: '<div class="' + cls + '"></div>' }) });
+  if (onclick) m.on('click', onclick);
+  return m.addTo(layer);
 }
 
-/* ---------- tela inicial ---------- */
-function renderNearby(d) {
+/* ============================ estado ============================ */
+const S = {
+  me: null,
+  mode: { t: 'near' },
+  near: null, nearErr: null, nearFail: 0, nearStops: [],
+  stopsAt: 0, stopsPos: null,
+  timer: null, thr: 5,
+  plan: { o: null, d: null, txtO: '', txtD: '', pick: null, opts: null, motivo: '' }
+};
+
+/* ============================ tela inicial ============================ */
+function center() { return S.me || [map.getCenter().lat, map.getCenter().lng]; }
+
+function renderNear() {
+  if (S.mode.t !== 'near') return;
   const keep = sheet.scrollTop;
-  const g = {};
-  d.buses.forEach(b => {
-    if (!g[b.l]) g[b.l] = { l: b.l, cl: b.cl, d: b.d, n: 0, min: b.dist || 0 };
-    g[b.l].n++;
-    if ((b.dist || 0) < g[b.l].min) g[b.l].min = b.dist;
-  });
-  const arr = Object.values(g).sort((a, b) => a.min - b.min).slice(0, 14);
-  const fl = favs();
+  const fl = favs(), al = alerts(), d = S.near;
   let h = '';
   if (fl.length) {
-    h += '<div class="lab first">Favoritos</div><div class="leds">' + fl.map((f, i) => f.t === 'line'
+    h += '<div class="lab">Favoritos</div><div class="leds">' + fl.map((f, i) => f.t === 'line'
       ? '<button class="led" data-f="' + i + '">' + esc(short(f.letreiro)) + '</button>'
       : '<button class="chipstop" data-f="' + i + '"><span class="pin"></span>' + esc(f.nome) + '</button>').join('') + '</div>';
   }
-  h += '<div class="lab' + (fl.length ? '' : ' first') + '">Perto de você: ' +
-    (d.buses.length ? d.buses.length + ' ônibus em 1 km' : 'nenhum ônibus em 1 km') + '</div>';
-  if (arr.length) {
-    h += '<div class="leds">' + arr.map((x, i) => '<button class="led" data-i="' + i + '">' + esc(short(x.l)) + '<span class="n">' + x.n + '</span></button>').join('') + '</div>';
-  } else {
-    h += '<div class="msg">Busque uma linha ou parada na barra de cima.</div>';
+  if (al.length) {
+    h += '<div class="lab">Alertas ativos</div>' + al.map((a, i) =>
+      '<div class="alert"><span class="led-tag">' + esc(short(a.letreiro)) + '</span><div class="t"><b>' + esc(a.nome) + '</b><span>' +
+      (a.eta == null ? 'aguardando previsão' : (a.eta <= 0 ? 'chegando agora' : 'previsto em ' + a.eta + ' min')) +
+      ' · avisa até ' + a.min + ' min</span></div><button class="x" data-a="' + i + '" aria-label="Remover alerta">&times;</button></div>').join('');
   }
-  if (nearStops.length) {
-    h += '<div class="lab">Paradas perto</div>' + nearStops.slice(0, 6).map((s, i) =>
-      '<div class="row" data-s="' + i + '"><span class="pin"></span><div class="t"><b>' + esc(s.nome) + '</b><span>' + esc(s.end) +
-      '</span></div><span class="dist">' + esc(s.dist) + ' m</span></div>').join('');
+  let arr = [];
+  if (!d) {
+    h += S.nearErr ? errHtml(S.nearErr) : '<div class="msg">Carregando ônibus por perto…</div>';
+  } else {
+    const g = {};
+    d.buses.forEach(b => {
+      const x = g[b.l] || (g[b.l] = { l: b.l, cl: b.cl, d: b.d, n: 0, min: Infinity });
+      x.n++;
+      if ((b.dist || 0) < x.min) { x.min = b.dist || 0; x.cl = b.cl; x.d = b.d; }
+    });
+    arr = Object.values(g).sort((a, b) => a.min - b.min).slice(0, 14);
+    h += '<div class="lab">Perto de você · ' + (d.buses.length ? d.buses.length + ' ônibus em 1 km' : 'nenhum ônibus em 1 km') + '</div>';
+    h += arr.length
+      ? '<div class="leds">' + arr.map((x, i) => '<button class="led" data-i="' + i + '" title="' + esc(x.d) + '">' + esc(short(x.l)) + '<span class="n">' + x.n + '</span></button>').join('') + '</div>'
+      : '<div class="msg">Busque uma linha ou parada na barra de cima.</div>';
+    if (S.nearStops.length) {
+      h += '<div class="lab">Paradas perto</div>' + S.nearStops.slice(0, 6).map((s, i) =>
+        '<div class="row" data-s="' + i + '"><span class="pin"></span><div class="t"><b>' + esc(s.nome) + '</b><span>' + esc(s.end) +
+        '</span></div><span class="dist">' + esc(s.dist) + ' m</span></div>').join('');
+    }
   }
   sheet.innerHTML = h;
   sheet.scrollTop = keep;
   sheet.querySelectorAll('[data-f]').forEach(el => el.onclick = () => {
     const f = fl[+el.dataset.f];
-    if (f.t === 'line') openLine({ cl: f.cl, letreiro: f.letreiro, tp: f.tp || '', ts: f.ts || '' }); else openStop(f);
+    if (f.t === 'line') openLine(f); else openStop(f);
   });
   sheet.querySelectorAll('[data-i]').forEach(el => el.onclick = () => {
     const x = arr[+el.dataset.i];
-    if (x.cl) openLine({ cl: x.cl, letreiro: x.l, tp: '', ts: x.d || '' });
+    if (x.cl != null) openLine({ cl: x.cl, letreiro: x.l, ts: x.d });
   });
-  sheet.querySelectorAll('[data-s]').forEach(el => el.onclick = () => openStop(nearStops[+el.dataset.s]));
+  sheet.querySelectorAll('[data-s]').forEach(el => el.onclick = () => openStop(S.nearStops[+el.dataset.s]));
+  sheet.querySelectorAll('[data-a]').forEach(el => el.onclick = () => {
+    const list = alerts(); list.splice(+el.dataset.a, 1); saveAlerts(list); renderNear();
+  });
 }
 
 async function loadNearStops(force) {
-  const c = me ? { lat: me[0], lng: me[1] } : map.getCenter();
-  const moved = lastStopsPos ? Math.hypot((c.lat - lastStopsPos.lat) * 111000, (c.lng - lastStopsPos.lng) * 102000) : 1e9;
-  if (!force && Date.now() - lastStopsAt < 60000 && moved < 150) return;
-  lastStopsAt = Date.now(); lastStopsPos = { lat: c.lat, lng: c.lng };
-  try { nearStops = await api('/api/paradas/perto?lat=' + c.lat + '&lon=' + c.lng + '&raio=400'); } catch (e) { return; }
-  if (mode.type === 'nearby') { drawNearStops(); if (lastNearby) renderNearby(lastNearby); }
+  const c = center();
+  const moved = S.stopsPos ? Math.hypot((c[0] - S.stopsPos[0]) * 111000, (c[1] - S.stopsPos[1]) * 102000) : 1e9;
+  if (!force && Date.now() - S.stopsAt < 60000 && moved < 150) return;
+  S.stopsAt = Date.now(); S.stopsPos = c;
+  try { S.nearStops = await api('/api/paradas/perto?lat=' + c[0] + '&lon=' + c[1] + '&raio=400'); } catch (e) { return; }
+  if (S.mode.t === 'near') { drawNearStops(); renderNear(); }
 }
 
-function backToNearby() {
-  setActiveTab('nearby');
-  mode = { type: 'nearby' };
+function backToNear() {
+  S.plan.pick = null;
+  S.mode = { t: 'near' };
   clearMap();
-  if (lastNearby) { drawBuses(lastNearby.buses); drawNearStops(); renderNearby(lastNearby); }
-  else sheet.innerHTML = '<div class="msg">Carregando ônibus por perto…</div>';
+  if (S.near) drawBuses(S.near.buses);
+  drawNearStops();
+  renderNear();
   refresh(); startLoop();
 }
 
-/* ---------- tela da linha ---------- */
-const BACK = '<button class="back" id="back" aria-label="Voltar"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>';
-
+/* ============================ tela da linha ============================ */
 function openLine(l) {
   hideResults();
-  setActiveTab('nearby');
+  const m = { t: 'line', cl: l.cl, label: l.letreiro, ok: false, fail: 0 };
+  const destino = l.ts || l.tp || 'Linha';
   const fav = { t: 'line', cl: l.cl, letreiro: l.letreiro, tp: l.tp || '', ts: l.ts || '' };
-  mode = { type: 'line', cl: l.cl, label: l.letreiro, loaded: false, fail: 0 };
-  clearMap();
+  S.mode = m; clearMap();
   sheet.innerHTML = '<div class="head">' + BACK + '<span class="led-tag">' + esc(l.letreiro) + '</span><div class="grow"><div class="title">' +
-    esc(l.ts || l.tp || 'Linha') + '</div><div class="sub" id="linfo">Carregando traçado…</div></div>' + starBtn(fav) + '</div><div id="lstops"></div>';
-  $('#back').onclick = backToNearby;
-  bindStar(fav);
-  refresh(true); startLoop();
+    esc(destino) + '</div><div class="sub" id="linfo">Carregando…</div></div>' + starBtn(fav) + '</div><div id="lstops"></div>';
+  bindHead(fav, backToNear);
+  refresh(true); loadRoute(m); startLoop();
 }
 
-function renderLineStops(d) {
-  const box = $('#lstops'); if (!box) return;
-  const withEta = d.stops.filter(s => s.eta && s.eta.length).sort((a, b) => a.eta[0].localeCompare(b.eta[0])).slice(0, 8);
-  if (!withEta.length) { box.innerHTML = '<div class="msg">Sem previsão de chegada nas paradas agora. O traçado da linha está no mapa.</div>'; return; }
-  box.innerHTML = '<div class="lab first">Próximas chegadas</div>' + withEta.map((s, i) =>
-    '<div class="row" data-s="' + i + '"><span class="pin"></span><div class="t"><b>' + esc(s.nome) + '</b><span>' + esc(s.end) + '</span></div>' +
-    '<span class="times">' + s.eta.map(t => '<span class="time">' + esc(t) + '</span>').join('') + '</span></div>').join('');
-  box.querySelectorAll('[data-s]').forEach(el => el.onclick = () => openStop(withEta[+el.dataset.s]));
-}
-
-/* ---------- tela da parada ---------- */
-function openStop(s) {
-  hideResults();
-  setActiveTab('nearby');
-  const fav = { t: 'stop', cp: s.cp, nome: s.nome, end: s.end, lat: s.lat, lon: s.lon };
-  mode = { type: 'stop', cp: s.cp, stopObj: s };
-  clearMap();
-  L.marker([s.lat, s.lon], { icon: L.divIcon({ className: '', html: '<div class="stop"></div>', iconSize: [0, 0] }) }).addTo(stopLayer);
-  map.setView([s.lat, s.lon], 17, { animate: false });
-  map.panBy([0, Math.round(innerHeight * 0.22)], { animate: false });
-  sheet.innerHTML = '<div class="head">' + BACK + '<div class="grow"><div class="title">' + esc(s.nome) + '</div><div class="sub">' + esc(s.end) +
-    '</div></div>' + starBtn(fav) + '</div><div class="field"><button class="btn-sub" id="quickStopAlert">Alertar chegada aqui (5 min)</button><button class="btn-sub" id="quickAlight">Alertar desembarque aqui</button></div><div id="prev"><div class="msg">Carregando previsões…</div></div>';
-  $('#back').onclick = backToNearby;
-  bindStar(fav);
-  $('#quickStopAlert').onclick = () => createAlert({ kind: 'arrival', title: 'Chegada em ' + s.nome, cp: s.cp, threshold_min: 5 });
-  $('#quickAlight').onclick = () => createAlert({ kind: 'alight', title: 'Descer em ' + s.nome, target_lat: s.lat, target_lon: s.lon, radius_m: 300 });
-  refresh(); startLoop();
-}
-
-function renderPrevision(linhas) {
-  const box = $('#prev');
-  if (!box) return;
-  if (!linhas.length) { box.innerHTML = '<div class="msg">Sem previsão de chegada nesta parada agora.</div>'; return; }
-  box.innerHTML = linhas.map(l =>
-    '<div class="pv"><span class="led-tag">' + esc(l.linha) + '</span><span class="d">' + esc(l.destino) + '</span>' +
-    '<span class="times">' + (l.previsoes.length ? l.previsoes.map(t => '<span class="time">' + esc(t) + '</span>').join('') : '<span class="d">sem previsão</span>') + '</span></div>'
-  ).join('');
-}
-
-/* ---------- planejador A -> B ---------- */
-function openPlanner() {
-  hideResults();
-  setActiveTab('planner');
-  mode = { type: 'planner' };
-  clearMap();
-  let origPt = me ? { label: 'Minha localização atual', lat: me[0], lon: me[1] } : null;
-  let destPt = null;
-
-  sheet.innerHTML = `
-    <div class="head">${BACK}<div class="grow"><div class="title">Planejador de Rota</div><div class="sub">Origem e destino em São Paulo</div></div></div>
-    <div class="field">
-      <input id="pOrig" placeholder="Origem (ex: Av. Paulista, 1578)" value="${origPt ? esc(origPt.label) : ''}">
-      <button class="btn-sub" id="pUseMe">GPS</button>
-    </div>
-    <div id="pOrigList"></div>
-    <div class="field">
-      <input id="pDest" placeholder="Destino (ex: Pinheiros, Largo da Batata)">
-    </div>
-    <div id="pDestList"></div>
-    <div class="field"><button class="btn-amber" id="pCalc" style="width:100%">Calcular trajeto</button></div>
-    <div id="pOpts"></div>
-  `;
-  $('#back').onclick = backToNearby;
-
-  function bindGeo(inputId, listId, setter) {
-    let t = null;
-    $(inputId).addEventListener('input', () => {
-      clearTimeout(t);
-      const val = $(inputId).value.trim();
-      if (val.length < 3) { $(listId).innerHTML = ''; return; }
-      t = setTimeout(async () => {
-        try {
-          const items = await api('/api/geocode?q=' + encodeURIComponent(val));
-          $(listId).innerHTML = '<div class="geo-list">' + items.map((it, idx) =>
-            '<div class="geo-item" data-g="' + idx + '">' + esc(it.label) + '</div>').join('') + '</div>';
-          $(listId).querySelectorAll('[data-g]').forEach(el => {
-            el.onclick = () => {
-              const chosen = items[+el.dataset.g];
-              setter(chosen);
-              $(inputId).value = chosen.label;
-              $(listId).innerHTML = '';
-            };
-          });
-        } catch (e) {}
-      }, 300);
-    });
-  }
-
-  bindGeo('#pOrig', '#pOrigList', pt => origPt = pt);
-  bindGeo('#pDest', '#pDestList', pt => destPt = pt);
-
-  $('#pUseMe').onclick = () => {
-    if (!me) { locate(); return; }
-    origPt = { label: 'Minha localização atual', lat: me[0], lon: me[1] };
-    $('#pOrig').value = origPt.label;
-    $('#pOrigList').innerHTML = '';
-  };
-
-  $('#pCalc').onclick = async () => {
-    const box = $('#pOpts');
-    if (!origPt && $('#pOrig').value.trim().length >= 3) {
-      const g = await api('/api/geocode?q=' + encodeURIComponent($('#pOrig').value.trim()));
-      if (g[0]) origPt = g[0];
-    }
-    if (!destPt && $('#pDest').value.trim().length >= 3) {
-      const g = await api('/api/geocode?q=' + encodeURIComponent($('#pDest').value.trim()));
-      if (g[0]) destPt = g[0];
-    }
-    if (!origPt || !destPt) {
-      box.innerHTML = '<div class="msg">Selecione ou digite origem e destino válidos.</div>';
-      return;
-    }
-    box.innerHTML = '<div class="msg">Calculando rotas…</div>';
-    try {
-      const data = await api(`/api/planejar?olat=${origPt.lat}&olon=${origPt.lon}&dlat=${destPt.lat}&dlon=${destPt.lon}`);
-      const opts = data.options || [];
-      if (!opts.length) { box.innerHTML = '<div class="msg">Nenhuma rota direta encontrada para esses pontos.</div>'; return; }
-      box.innerHTML = opts.map((o, idx) => `
-        <div class="opt-card" data-o="${idx}">
-          <div class="opt-top"><span>${esc(o.titulo)}</span><span class="opt-badge">${esc(o.duracao_min)} min</span></div>
-          <div class="sub">${esc(o.resumo)}</div>
-        </div>
-      `).join('');
-      const drawOpt = o => {
-        routeLayer.clearLayers();
-        const allPts = [];
-        (o.legs || []).forEach(leg => {
-          const isWalk = leg.mode === 'walk';
-          const poly = L.polyline(leg.path || [], {
-            color: isWalk ? '#4da3ff' : '#ffb000',
-            weight: isWalk ? 3 : 5,
-            opacity: 0.9,
-            dashArray: isWalk ? '6 6' : null,
-          }).addTo(routeLayer);
-          allPts.push(...(leg.path || []));
-        });
-        fitTo(allPts);
-      };
-      drawOpt(opts[0]);
-      box.querySelectorAll('[data-o]').forEach(el => {
-        el.onclick = () => drawOpt(opts[+el.dataset.o]);
-      });
-    } catch (e) {
-      box.innerHTML = errHtml(e.message);
-    }
-  };
-}
-
-/* ---------- alertas ---------- */
-async function requestNotifyPerm() {
-  if ('Notification' in window && Notification.permission === 'default') {
-    try { await Notification.requestPermission(); } catch (e) {}
-  }
-}
-
-function fireLocalNotice(title, body) {
-  if (navigator.vibrate) navigator.vibrate([250, 120, 250]);
-  if ('Notification' in window && Notification.permission === 'granted') {
-    try { new Notification(title, { body }); } catch (e) {}
-  }
-}
-
-async function createAlert(payload) {
-  await requestNotifyPerm();
+async function loadRoute(m) {
   try {
-    await api('/api/alertas', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (payload.kind === 'alight' && payload.target_lat != null && payload.target_lon != null) {
-      startAlightWatcher();
-    }
-    openAlerts();
-  } catch (e) {
-    alert(e.message);
-  }
-}
-
-function startAlightWatcher() {
-  if (!navigator.geolocation || watchId != null) return;
-  watchId = navigator.geolocation.watchPosition(pos => {
-    const lat = pos.coords.latitude, lon = pos.coords.longitude;
-    me = [lat, lon];
-    alertsCache.forEach(al => {
-      if (al.kind === 'alight' && !al.triggered && al.target_lat != null && al.target_lon != null) {
-        const dy = (al.target_lat - lat) * 111320;
-        const dx = (al.target_lon - lon) * 111320 * Math.cos(lat * Math.PI / 180);
-        const d = Math.hypot(dx, dy);
-        if (d <= (al.radius_m || 300) && !notifiedIds.has(al.id)) {
-          notifiedIds.add(al.id);
-          al.triggered = true;
-          al.reason = `Você está a ${Math.round(d)} m do ponto de desembarque.`;
-          fireLocalNotice('Hora de descer — BusSP', al.title);
-          if (mode.type === 'alerts') renderAlertsList();
-        }
-      }
-    });
-  }, () => {}, { enableHighAccuracy: true, maximumAge: 5000 });
-}
-
-function renderAlertsList() {
-  const box = $('#alertsList');
-  if (!box) return;
-  if (!alertsCache.length) {
-    box.innerHTML = '<div class="msg">Nenhum alerta ativo. Crie um alerta de chegada ou desembarque.</div>';
-    return;
-  }
-  box.innerHTML = alertsCache.map(al => `
-    <div class="alert-card ${al.triggered ? 'fired' : ''}">
-      <div>
-        <b>${esc(al.title)}</b>
-        <div class="sub">${esc(al.triggered ? (al.reason || 'Disparado!') : (al.kind === 'arrival' ? `Avisar com até ${al.threshold_min} min` : `Desembarque em até ${al.radius_m || 300} m`))}</div>
-      </div>
-      <button class="alert-del" data-del="${esc(al.id)}">Remover</button>
-    </div>
-  `).join('');
-  box.querySelectorAll('[data-del]').forEach(btn => {
-    btn.onclick = async () => {
-      await api('/api/alertas/' + encodeURIComponent(btn.dataset.del), { method: 'DELETE' });
-      openAlerts();
-    };
-  });
-}
-
-async function openAlerts() {
-  hideResults();
-  setActiveTab('alerts');
-  mode = { type: 'alerts' };
-  sheet.innerHTML = `
-    <div class="head">${BACK}<div class="grow"><div class="title">Alertas de Viagem</div><div class="sub">Chegada no ponto e desembarque</div></div></div>
-    <div class="field">
-      <input id="alTitle" placeholder="Ex: Linha 8000-10 na Paulista">
-      <input id="alMin" type="number" min="1" max="30" value="5" style="max-width:74px" title="Minutos">
-      <button class="btn-amber" id="alAdd">+ Criar</button>
-    </div>
-    <div id="alertsList"><div class="msg">Carregando alertas…</div></div>
-  `;
-  $('#back').onclick = backToNearby;
-
-  $('#alAdd').onclick = () => {
-    const title = $('#alTitle').value.trim() || 'Alerta de ônibus';
-    const mins = Math.max(1, Math.min(30, parseInt($('#alMin').value || '5', 10)));
-    const cp = nearStops[0]?.cp || 100;
-    createAlert({ kind: 'arrival', title, cp, threshold_min: mins });
-  };
-
-  try {
-    const res = await api('/api/alertas');
-    alertsCache = res.alerts || [];
-    renderAlertsList();
-  } catch (e) {
-    $('#alertsList').innerHTML = errHtml(e.message);
-  }
-}
-
-async function pollAlerts() {
-  try {
-    const res = await api('/api/alertas/verificar');
-    alertsCache = res.alerts || [];
-    (res.triggered || []).forEach(al => {
-      if (!notifiedIds.has(al.id)) {
-        notifiedIds.add(al.id);
-        fireLocalNotice('BusSP — Alerta', al.reason || al.title);
-      }
-    });
-    if (mode.type === 'alerts') renderAlertsList();
+    const d = await api('/api/linha/' + m.cl + '/trajeto');
+    if (S.mode === m) drawRoute(d.segs);
   } catch (e) {}
 }
 
-/* ---------- atualização ---------- */
-async function refresh(fit) {
-  const m = mode;
+function renderLineStops(d) {
+  const box = $('#lstops');
+  if (!box) return;
+  const withEta = d.stops.filter(s => s.eta && s.eta.length).sort((a, b) => a.eta[0].localeCompare(b.eta[0])).slice(0, 8);
+  if (!withEta.length) {
+    box.innerHTML = '<div class="msg">Sem previsão de chegada nas paradas agora. O trajeto aparece no mapa.</div>';
+    return;
+  }
+  box.innerHTML = '<div class="lab">Próximas chegadas</div>' + withEta.map((s, i) =>
+    '<div class="row" data-s="' + i + '"><span class="pin"></span><div class="t"><b>' + esc(s.nome) + '</b><span>' + esc(s.end) +
+    '</span></div><span class="times">' + s.eta.map(t => '<span class="time">' + esc(t) + '</span>').join('') + '</span></div>').join('');
+  box.querySelectorAll('[data-s]').forEach(el => el.onclick = () => openStop(withEta[+el.dataset.s]));
+}
+
+/* ============================ tela da parada ============================ */
+function openStop(s) {
+  hideResults();
+  const fav = { t: 'stop', cp: s.cp, nome: s.nome, end: s.end || '', lat: s.lat, lon: s.lon };
+  const m = { t: 'stop', cp: s.cp, nome: s.nome, linhas: null };
+  S.mode = m; clearMap();
+  pinMarker(s.lat, s.lon, 'stop', LR.stops);
+  centerOn([s.lat, s.lon], 18);
+  sheet.innerHTML = '<div class="head">' + BACK + '<div class="grow"><div class="title">' + esc(s.nome) + '</div><div class="sub">' +
+    esc(s.end || '') + '</div></div>' + starBtn(fav) + '</div><div id="prev"><div class="msg">Carregando previsões…</div></div>';
+  bindHead(fav, backToNear);
+  refresh(); startLoop();
+}
+
+function renderPrev(d) {
+  const m = S.mode;
+  if (m.t !== 'stop') return;
+  m.linhas = d;
+  const box = $('#prev');
+  if (!box) return;
+  if (!d.linhas.length) { box.innerHTML = '<div class="msg">Sem previsão de chegada nesta parada agora.</div>'; return; }
+  const al = alerts();
+  box.innerHTML = '<div class="thr"><span>Avisar quando faltar</span>' + [2, 5, 10].map(n =>
+    '<button class="chip' + (S.thr === n ? ' on' : '') + '" data-thr="' + n + '">' + n + ' min</button>').join('') + '</div>' +
+    d.linhas.map((l, i) => {
+      const id = m.cp + ':' + l.cl + ':' + l.linha;
+      const on = al.some(a => a.id === id);
+      const times = l.previsoes.length ? l.previsoes.map(t => '<span class="time">' + esc(t) + '</span>').join('') : '<span class="d">sem previsão</span>';
+      return '<div class="pv"><span class="led-tag">' + esc(l.linha) + '</span><span class="d">' + esc(l.destino) +
+        '</span><span class="times">' + times + '</span><button class="bell' + (on ? ' on' : '') + '" data-b="' + i +
+        '" aria-label="' + (on ? 'Remover alerta' : 'Avisar quando chegar') + '">' + ICON.bell + '</button></div>';
+    }).join('');
+  box.querySelectorAll('[data-thr]').forEach(b => b.onclick = () => { S.thr = +b.dataset.thr; renderPrev(d); });
+  box.querySelectorAll('[data-b]').forEach(b => b.onclick = () => toggleAlert(d.linhas[+b.dataset.b], m));
+}
+
+function toggleAlert(l, m) {
+  let list = alerts();
+  const id = m.cp + ':' + l.cl + ':' + l.linha;
+  if (list.some(a => a.id === id)) {
+    list = list.filter(a => a.id !== id);
+    toast('Alerta removido');
+  } else {
+    if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
+    list.unshift({ id, cl: l.cl, letreiro: l.linha, destino: l.destino, cp: m.cp, nome: m.nome,
+                   min: S.thr, last: 0, eta: null, created: Date.now() });
+    toast('Aviso criado: ' + l.linha + ' quando faltar ' + S.thr + ' min');
+  }
+  saveAlerts(list);
+  renderPrev(m.linhas);
+}
+
+async function checkAlerts() {
+  const list = alerts();
+  if (!list.length) return;
+  const cps = [...new Set(list.map(a => a.cp))];
+  const got = {};
+  await Promise.all(cps.map(cp => api('/api/parada/' + cp + '/previsao').then(d => { got[cp] = d; }).catch(() => {})));
+  let changed = false;
+  list.forEach(a => {
+    const d = got[a.cp];
+    if (!d) return;
+    const row = d.linhas.find(l => l.cl === a.cl);
+    const mins = row ? row.previsoes.map(t => minsAte(t, d.agora)).filter(x => x >= -1) : [];
+    const eta = mins.length ? Math.min(...mins) : null;
+    if (a.eta !== eta) { a.eta = eta; changed = true; }
+    if (eta != null && eta <= a.min && (!a.last || Date.now() - a.last > 10 * 60000)) {
+      a.last = Date.now(); changed = true;
+      notify('Ônibus chegando', a.letreiro + ' em ' + a.nome + ': ' + (eta <= 0 ? 'chegando agora' : 'em ' + eta + ' min'));
+    }
+  });
+  if (changed) saveAlerts(list);
+  if (S.mode.t === 'near') renderNear();
+}
+
+/* ============================ planejador ============================ */
+function openPlan() {
+  hideResults();
+  const P = S.plan;
+  S.mode = { t: 'plan' };
+  clearMap();
+  sheet.innerHTML = '<div class="head">' + BACK + '<div class="grow"><div class="title">Planejar trajeto</div>' +
+    '<div class="sub">Ônibus, baldeações e ruas reais</div></div></div>' +
+    '<div class="fld"><span class="dot o"></span><input id="pO" placeholder="De onde? (endereço)" autocomplete="off" value="' + esc(P.txtO) + '">' +
+    '<button class="mini" id="pOme" aria-label="Usar minha localização" title="Minha localização">' + ICON.pin + '</button>' +
+    '<button class="mini" id="pOmap" aria-label="Escolher origem no mapa" title="Escolher no mapa">' + ICON.map + '</button></div>' +
+    '<div class="fld"><span class="dot d"></span><input id="pD" placeholder="Para onde? (endereço)" autocomplete="off" value="' + esc(P.txtD) + '">' +
+    '<button class="mini" id="pDmap" aria-label="Escolher destino no mapa" title="Escolher no mapa">' + ICON.map + '</button></div>' +
+    (P.pick ? '<div class="hint">Toque no mapa para escolher ' + (P.pick === 'o' ? 'a origem' : 'o destino') + '.</div>' : '') +
+    '<button class="cta" id="pGo">Buscar trajetos</button><div id="pRes"></div>';
+  $('#back').onclick = backToNear;
+  $('#pO').oninput = e => { P.txtO = e.target.value; };
+  $('#pD').oninput = e => { P.txtD = e.target.value; };
+  $('#pOme').onclick = async () => {
+    try {
+      const ll = await getMe();
+      setMe(ll);
+      P.o = { lat: ll[0], lon: ll[1], label: 'Minha localização' };
+      P.txtO = 'Minha localização';
+      $('#pO').value = P.txtO;
+    } catch (e) { toast(e.message, 4000); }
+  };
+  $('#pOmap').onclick = () => startPick('o');
+  $('#pDmap').onclick = () => startPick('d');
+  $('#pGo').onclick = planGo;
+  renderOptions();
+}
+
+function startPick(w) {
+  const P = S.plan;
+  P.txtO = $('#pO').value; P.txtD = $('#pD').value;
+  P.pick = w;
+  openPlan();
+  toast('Toque no mapa para escolher ' + (w === 'o' ? 'a origem' : 'o destino'), 3500);
+}
+
+map.on('click', e => {
+  const w = S.plan.pick;
+  if (!w) return;
+  S.plan.pick = null;
+  S.plan[w] = { lat: e.latlng.lat, lon: e.latlng.lng, label: 'Ponto no mapa' };
+  S.plan[w === 'o' ? 'txtO' : 'txtD'] = 'Ponto no mapa';
+  S.plan.opts = null;
+  openPlan();
+  toast('Ponto ' + (w === 'o' ? 'de origem' : 'de destino') + ' escolhido');
+});
+
+async function resolvePlace(txt, cur) {
+  if (cur && cur.label === txt) return cur;
+  const arr = await api('/api/geocode?q=' + enc(txt));
+  if (!arr.length) throw new Error('Endereço não encontrado: "' + txt + '"');
+  return { lat: arr[0].lat, lon: arr[0].lon, label: txt };
+}
+
+async function planGo() {
+  const P = S.plan;
+  const tO = ($('#pO').value || '').trim(), tD = ($('#pD').value || '').trim();
+  if (!tO || !tD) { toast('Preencha a origem e o destino'); return; }
+  const res = $('#pRes');
+  res.innerHTML = '<div class="msg">Procurando endereços e ônibus…</div>';
+  P.opts = null;
   try {
-    if (m.type === 'nearby') {
-      const c = me ? { lat: me[0], lng: me[1] } : map.getCenter();
-      const d = await api('/api/nearby?lat=' + c.lat + '&lon=' + c.lng + '&raio=1000');
-      if (mode !== m) return;
-      lastNearby = d; nearFail = 0;
-      drawBuses(d.buses); renderNearby(d); loadNearStops(false);
-    } else if (m.type === 'line') {
-      const d = await api('/api/linha/' + m.cl + '/detalhe?label=' + encodeURIComponent(m.label));
-      if (mode !== m) return;
-      m.loaded = true; m.fail = 0;
-      drawBuses(d.buses); drawRoute(d.stops, d.route);
-      if (fit) {
-        const pts = (d.route && d.route.length) ? d.route : d.stops.map(s => [s.lat, s.lon]);
-        fitTo(d.buses.map(b => [b.lat, b.lon]).concat(pts));
-      }
+    P.o = await resolvePlace(tO, P.o);
+    P.d = await resolvePlace(tD, P.d);
+    P.txtO = tO; P.txtD = tD;
+    const d = await api('/api/planejar?olat=' + P.o.lat + '&olon=' + P.o.lon + '&dlat=' + P.d.lat + '&dlon=' + P.d.lon);
+    P.opts = d.opcoes; P.motivo = d.motivo || '';
+    renderOptions();
+  } catch (e) {
+    res.innerHTML = errHtml(e.message);
+  }
+}
+
+function renderOptions() {
+  const res = $('#pRes');
+  if (!res) return;
+  const ops = S.plan.opts;
+  if (!ops) { res.innerHTML = ''; return; }
+  if (!ops.length) { res.innerHTML = '<div class="msg">' + esc(S.plan.motivo || 'Nenhum trajeto encontrado.') + '</div>'; return; }
+  res.innerHTML = '<div class="lab">' + ops.length + ' opções · tempos estimados</div>' + ops.map((o, i) => {
+    const buses = o.trechos.filter(t => t.tipo === 'onibus');
+    const first = buses[0];
+    const trocas = o.trocas ? (o.trocas > 1 ? o.trocas + ' baldeações' : '1 baldeação') : 'direto';
+    return '<button class="opt" data-o="' + i + '"><div class="opt-top"><b>' + o.tempo + ' min</b><span>' + trocas + ' · ' + o.caminhada + ' m a pé</span></div>' +
+      '<div class="opt-legs">' + buses.map(t => '<span class="led-tag">' + esc(short(t.letreiro)) + '</span>').join('<span class="arr">›</span>') + '</div>' +
+      '<div class="opt-sub">Embarque em ' + esc(first.embarque.nome) + (first.espera != null ? ' · próximo em ' + first.espera + ' min' : '') + '</div></button>';
+  }).join('');
+  res.querySelectorAll('[data-o]').forEach(b => b.onclick = () => selectOption(+b.dataset.o));
+}
+
+function legHtml(t) {
+  if (t.tipo === 'pe') {
+    return '<div class="leg walk"><span class="ic">' + ICON.walk + '</span><div class="t"><b>Caminhe ' + t.m + ' m</b><span>cerca de ' + t.min + ' min</span></div></div>';
+  }
+  const prox = t.espera != null ? ' · próximo ' + (t.proximo ? esc(t.proximo) + ' (' + t.espera + ' min)' : 'em ' + t.espera + ' min') : '';
+  return '<button class="leg bus" data-cl="' + t.cl + '" data-l="' + esc(t.letreiro) + '" data-d="' + esc(t.destino) + '">' +
+    '<span class="led-tag">' + esc(t.letreiro) + '</span><div class="t"><b>Embarque: ' + esc(t.embarque.nome) + '</b>' +
+    '<span>Rumo a ' + esc(t.destino) + ' · ' + t.paradas + ' paradas · ~' + t.min + ' min' + prox + '</span>' +
+    '<span>Desça em: ' + esc(t.desembarque.nome) + '</span></div><span class="go">Linha ›</span></button>';
+}
+
+async function selectOption(idx) {
+  const o = S.plan.opts && S.plan.opts[idx];
+  if (!o) return;
+  const m = { t: 'opt' };
+  S.mode = m; clearMap();
+  const sub = o.caminhada + ' m a pé' + (o.trocas ? ' · ' + o.trocas + (o.trocas > 1 ? ' baldeações' : ' baldeação') : ' · direto');
+  sheet.innerHTML = '<div class="head">' + BACK + '<div class="grow"><div class="title">' + o.tempo + ' min</div><div class="sub">' + sub + '</div></div></div>' +
+    o.trechos.map(legHtml).join('') + '<div class="foot2">Tempos estimados. As previsões podem mudar.</div>';
+  $('#back').onclick = openPlan;
+  sheet.querySelectorAll('.leg.bus').forEach(el => el.onclick = () =>
+    openLine({ cl: +el.dataset.cl, letreiro: el.dataset.l, ts: el.dataset.d }));
+
+  const pts = [];
+  const a = o.trechos[0].de, b = o.trechos[o.trechos.length - 1].ate;
+  pinMarker(a[0], a[1], 'dotm o', LR.plan);
+  pinMarker(b[0], b[1], 'dotm d', LR.plan);
+  const jobs = o.trechos.map(async t => {
+    if (t.tipo === 'pe') {
+      let w = { pts: [t.de, t.ate], real: false };
+      try { w = await api('/api/pe?lat1=' + t.de[0] + '&lon1=' + t.de[1] + '&lat2=' + t.ate[0] + '&lon2=' + t.ate[1]); } catch (e) {}
+      if (S.mode !== m) return;
+      L.polyline(w.pts, { color: '#e8eaed', weight: 4, opacity: 0.9, dashArray: w.real ? null : '2 8', lineCap: 'round' }).addTo(LR.plan);
+      pts.push(...w.pts);
+    } else {
+      if (S.mode !== m) return;
+      L.polyline(t.geom, { color: '#000', weight: 8, opacity: 0.55 }).addTo(LR.plan);
+      L.polyline(t.geom, { color: '#ffb000', weight: 5, opacity: 0.95 }).addTo(LR.plan);
+      pts.push(...t.geom);
+      pinMarker(t.embarque.lat, t.embarque.lon, 'stop', LR.plan, () => openStop(t.embarque));
+      pinMarker(t.desembarque.lat, t.desembarque.lon, 'stop end', LR.plan, () => openStop(t.desembarque));
+    }
+  });
+  await Promise.all(jobs);
+  if (S.mode === m) fitTo(pts);
+}
+
+/* ============================ atualização ============================ */
+async function refresh(fit) {
+  const m = S.mode;
+  try {
+    if (m.t === 'near') {
+      const c = center();
+      const d = await api('/api/nearby?lat=' + c[0] + '&lon=' + c[1] + '&raio=1000');
+      if (S.mode !== m) return;
+      S.near = d; S.nearErr = null; S.nearFail = 0;
+      drawBuses(d.buses); drawNearStops(); renderNear(); loadNearStops(false);
+    } else if (m.t === 'line') {
+      const d = await api('/api/linha/' + m.cl + '/detalhe?label=' + enc(m.label));
+      if (S.mode !== m) return;
+      m.ok = true; m.fail = 0;
+      drawBuses(d.buses); drawStops(d.stops);
+      if (fit) fitTo(d.buses.map(b => [b.lat, b.lon]).concat(d.stops.map(s => [s.lat, s.lon])));
       const el = $('#linfo');
       if (el) el.textContent = d.buses.length ? d.buses.length + ' ônibus circulando agora' : 'Nenhum ônibus circulando agora';
       renderLineStops(d);
-    } else if (m.type === 'stop') {
+    } else if (m.t === 'stop') {
       const d = await api('/api/parada/' + m.cp + '/previsao');
-      if (mode !== m) return;
-      renderPrevision(d.linhas);
+      if (S.mode !== m) return;
+      renderPrev(d);
     }
   } catch (e) {
-    if (mode !== m) return;
-    if (m.type === 'nearby') {
-      if (lastNearby && ++nearFail < 3) return;
-      sheet.innerHTML = errHtml(e.message);
-    } else if (m.type === 'line') {
-      if (m.loaded && ++m.fail < 3) return;
+    if (S.mode !== m) return;
+    if (m.t === 'near') {
+      S.nearFail++;
+      if (S.near && S.nearFail < 3) return;
+      S.nearErr = e.message; renderNear();
+    } else if (m.t === 'line') {
+      if (m.ok && ++m.fail < 3) return;
       const el = $('#linfo'); if (el) el.textContent = e.message;
-    } else if (m.type === 'stop') {
-      const el = $('#prev'); if (el && el.querySelector('.msg')) el.innerHTML = errHtml(e.message);
+    } else if (m.t === 'stop') {
+      if (m.linhas) return;
+      const el = $('#prev'); if (el) el.innerHTML = errHtml(e.message);
     }
   }
-  pollAlerts();
 }
-function startLoop() { clearInterval(timer); timer = setInterval(() => refresh(false), 15000); }
 
-/* ---------- busca ---------- */
+function startLoop() {
+  clearInterval(S.timer);
+  S.timer = setInterval(() => { refresh(false); checkAlerts(); }, 15000);
+}
+
+/* ============================ busca ============================ */
 const results = $('#results'), q = $('#q'), clearBtn = $('#clear');
-function showResults(html) { results.innerHTML = html; results.style.display = 'block'; }
+let debounce, seq = 0;
+function showResults(h) { results.innerHTML = h; results.style.display = 'block'; }
 function hideResults() { results.style.display = 'none'; results.innerHTML = ''; q.blur(); }
 
-let seq = 0;
 async function search(text) {
   const my = ++seq;
   if (text.length < 2) { results.style.display = 'none'; return; }
   showResults('<div class="msg" style="padding:14px">Buscando…</div>');
   try {
-    const [ls, ps] = await Promise.all([api('/api/linhas?q=' + encodeURIComponent(text)), api('/api/paradas?q=' + encodeURIComponent(text))]);
+    const [ls, ps] = await Promise.all([api('/api/linhas?q=' + enc(text)), api('/api/paradas?q=' + enc(text))]);
     if (my !== seq) return;
     let h = '';
     if (ls.length) {
       h += '<div class="sec">Linhas</div>' + ls.map((l, i) =>
-        '<div class="row" data-l="' + i + '"><span class="led-tag">' + esc(l.letreiro) + '</span><div class="t"><b>' + esc(l.sl === 1 ? l.ts : l.tp) +
-        '</b><span>' + esc(l.tp) + ' &#8644; ' + esc(l.ts) + '</span></div></div>').join('');
+        '<div class="row" data-l="' + i + '"><span class="led-tag">' + esc(l.letreiro) + '</span><div class="t"><b>' + esc(l.ts || l.tp) +
+        '</b><span>' + esc(l.tp) + ' · ' + esc(l.ts) + '</span></div></div>').join('');
     }
     if (ps.length) {
       h += '<div class="sec">Paradas</div>' + ps.map((p, i) =>
@@ -1423,34 +1610,36 @@ async function search(text) {
     if (my === seq) showResults('<div style="padding:12px 14px">' + errHtml(e.message) + '</div>');
   }
 }
-let debounce;
 q.addEventListener('input', () => {
   clearBtn.style.display = q.value ? 'block' : 'none';
-  clearTimeout(debounce); debounce = setTimeout(() => search(q.value.trim()), 350);
+  clearTimeout(debounce);
+  debounce = setTimeout(() => search(q.value.trim()), 350);
 });
 clearBtn.onclick = () => { q.value = ''; clearBtn.style.display = 'none'; seq++; results.style.display = 'none'; q.focus(); };
+$('#planBtn').onclick = () => { hideResults(); openPlan(); };
 
-/* ---------- localização & abas ---------- */
-function locate() {
-  if (!navigator.geolocation) return;
-  navigator.geolocation.getCurrentPosition(pos => {
-    me = [pos.coords.latitude, pos.coords.longitude];
-    if (meMarker) map.removeLayer(meMarker);
-    meMarker = L.marker(me, { icon: L.divIcon({ className: '', html: '<div class="me"></div>', iconSize: [0, 0] }), interactive: false }).addTo(map);
-    if (mode.type === 'nearby') {
-      map.setView(me, 16, { animate: false });
-      map.panBy([0, Math.round(innerHeight * 0.12)], { animate: false });
+/* ============================ localização ============================ */
+async function locate(opts = {}) {
+  try {
+    const ll = await getMe();
+    setMe(ll);
+    if (S.mode.t === 'near') {
+      centerOn(ll, 17);
       refresh(); loadNearStops(true);
     }
-  }, () => {}, { enableHighAccuracy: true, timeout: 10000 });
+  } catch (e) {
+    if (!opts.silent) toast(e.message, 4000);
+  }
 }
-$('#loc').onclick = () => { if (mode.type !== 'nearby') backToNearby(); locate(); };
-$('#tabNearby').onclick = backToNearby;
-$('#tabPlan').onclick = openPlanner;
-$('#tabAlerts').onclick = openAlerts;
+$('#loc').onclick = () => { if (S.mode.t !== 'near') backToNear(); locate(); };
 
+/* ============================ início ============================ */
+$('#planBtn').innerHTML = ICON.route;
+$('#loc').innerHTML = ICON.pin;
 api('/api/status').then(s => { if (s.demo) $('#demo').style.display = 'block'; }).catch(() => {});
-refresh(); startLoop(); locate();
+backToNear();
+checkAlerts();
+locate({ silent: true });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 </script>
 </body>
