@@ -1130,9 +1130,18 @@ function getMe() {
 
 /* ============================ mapa ============================ */
 const map = L.map('map', { zoomControl: false, attributionControl: false, minZoom: 11, maxZoom: 20 }).setView(SP, 16);
-L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+/*L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
   subdomains: 'abcd', maxZoom: 20, maxNativeZoom: 19, detectRetina: true,
   attribution: '&copy; OpenStreetMap &copy; CARTO'
+}).addTo(map);*/
+
+const TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const TILE_ATTR = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributeurs';
+L.tileLayer(TILE_URL, {
+  attribution: TILE_ATTR,
+  maxZoom: 20,
+  maxNativeZoom: 19,   // OSM s'arrête à 19 ; au-delà, Leaflet agrandit les tuiles
+  detectRetina: false  // OSM n'a pas de tuiles @2x
 }).addTo(map);
 
 const LR = {
