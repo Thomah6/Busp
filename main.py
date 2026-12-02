@@ -990,6 +990,9 @@ HTML = r"""<!doctype html>
   .me { position:absolute; width:18px; height:18px; margin:-9px 0 0 -9px; border-radius:50%; background:var(--blue); border:3px solid #fff; animation:pulse 2s infinite; }
   @keyframes pulse { 0% { box-shadow:0 0 0 0 rgba(77,163,255,.6); } 100% { box-shadow:0 0 0 18px rgba(77,163,255,0); } }
   @media (prefers-reduced-motion: reduce) { .me { animation:none; } }
+  .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) brightness(.95) contrast(.9);
+}
 </style>
 </head>
 <body>
@@ -1016,7 +1019,7 @@ HTML = r"""<!doctype html>
 <div id="sheet">
   <button id="loc" aria-label="Minha localização"></button>
   <div id="sheetBody"></div>
-  <div class="foot">Ônibus: SPTrans Olho Vivo · Mapa: OpenStreetMap, CARTO · Ruas: OSRM</div>
+  <div class="foot">Ônibus: SPTrans Olho Vivo · Mapa: OpenStreetMap contributeurs  · Ruas: OSRM</div>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
